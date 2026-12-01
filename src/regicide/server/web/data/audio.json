@@ -1,0 +1,93 @@
+{
+ "version": 2,
+ "rev": "2026-11-30",
+ "defaultSet": "classic",
+ "clipDigest": "20f6e86eed5640dbbe8a4c49d754d3bf245d9fd32e3afb8cd0e7bff1dc7fcd8b",
+ "menu": {
+  "mode": "playlist",
+  "volume": 0.2,
+  "pauseMs": 4000,
+  "tracks": [
+   {
+    "id": "menu_1",
+    "label": "Embers on the Flagstone",
+    "file": "sounds/track__embers-on-the-flagstone.mp3"
+   },
+   {
+    "id": "menu_2",
+    "label": "The Happy Whistler",
+    "file": "sounds/track__the-happy-whistler.mp3"
+   }
+  ]
+ },
+ "sets": {
+  "classic": {
+   "label": "Classic",
+   "gain": 1.0,
+   "events": {
+    "play": [
+     "card_flip_table_01.ogg",
+     "card_place_wood_01.ogg"
+    ],
+    "setup": [
+     "shuffle_riffle_01.ogg",
+     "card_deal_01.ogg"
+    ],
+    "draw": [
+     "card_draw_fast_01.ogg"
+    ],
+    "suffer": [
+     "card_flip_01.ogg"
+    ],
+    "combo": [
+     "synth_combo.ogg"
+    ],
+    "shield": [
+     "synth_shield.ogg"
+    ],
+    "heal": [
+     "heal_01.ogg"
+    ],
+    "damage": [
+     "hit_light_01.ogg"
+    ],
+    "damage_double": [
+     "hit_light_01.ogg"
+    ],
+    "enemy_attack": [
+     "synth_enemy_attack.ogg"
+    ],
+    "enemy_reveal": [
+     "card_reveal_rare.ogg"
+    ],
+    "tier": [
+     "synth_tier.ogg"
+    ],
+    "defeat": [
+     "synth_defeat.ogg"
+    ],
+    "recruit": [
+     "card_reveal_rare.ogg"
+    ],
+    "jester_flip": [
+     "synth_jester.ogg"
+    ],
+    "turn_end": [
+     "turn_start.ogg"
+    ],
+    "yield": [
+     "synth_ui_click.ogg"
+    ],
+    "win": [
+     "sounds/track__victory-bell-fanfare.mp3"
+    ],
+    "lose": [
+     "sounds/track__the-piper-stinger.mp3"
+    ],
+    "leaderboard": [
+     "slot_win_small_01.ogg"
+    ]
+   }
+  }
+ }
+}
