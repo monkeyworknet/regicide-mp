@@ -29,7 +29,7 @@ const TOLERANCE = 8; // px; the board is laid out with fixed sizes and a grid, s
 const VIEWPORTS = [
   { name: 'desktop', width: 1440, height: 900 },
   { name: 'phone', width: 390, height: 844 },
-  // A reference laptop viewport: the solo board was squeezed into a 1150px strip here
+  // The operator's laptop: the solo board was squeezed into a 1150px strip here
   // because a co-op rail rule leaked into solo (playtest 3, note 2).
   { name: 'wide', width: 2560, height: 1600 },
 ];

@@ -1,0 +1,255 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Privacy policy — Regicide</title>
+<meta name="description" content="What Regicide collects, what it does not, and the choices you have.">
+<!--
+  Privacy policy.
+
+  REQUIRED BY GOOGLE: an app using Google Sign-In must publish a privacy policy at a stable
+  public URL, and the consent screen must link to it. Without one, sign-in is limited to test
+  users.
+
+  Every factual claim below was checked against this build, because a policy that describes
+  behaviour the code does not have is worse than no policy: it is a promise a player might
+  rely on. Where a claim constrains the design, the code says so too:
+
+    - no email is stored          -> server/auth.go (Account has sub, name, avatar only)
+    - optional sign-in            -> ADR-016; a host with no client shows no door
+    - a run counts only if you    -> ADR-016 (bind at creation, no claim, no import)
+      signed in before it started
+    - no third-party scripts      -> index.html loads only same-origin modules
+    - one cookie for sign-in      -> server/auth.go (HttpOnly, SameSite=Lax, HMAC-signed)
+
+  This page is deliberately self-contained: no scripts, no external fonts, no trackers. A page
+  about privacy that phones home to fetch a font would be a joke at the reader's expense.
+-->
+<style>
+  :root {
+    --felt: #14294a; --felt-deep: #0a1630; --panel: #1d3a66;
+    --ink: #f2f0e6; --ink-dim: #b8cbe6; --gold: #d4a017; --rule: rgba(184, 203, 230, 0.22);
+    --font: system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  html { background: var(--felt-deep); }
+  body {
+    margin: 0; color: var(--ink); font-family: var(--font); line-height: 1.6;
+    background: linear-gradient(180deg, var(--felt) 0%, var(--felt-deep) 100%);
+    background-attachment: fixed; min-height: 100vh;
+    font-size: clamp(15px, 1.05vw + 12px, 17px);
+  }
+  .wrap { max-width: 46rem; margin: 0 auto; padding: clamp(16px, 4vw, 40px) clamp(16px, 4vw, 28px) 64px; }
+  header.doc-head { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap; padding-bottom: 14px; border-bottom: 1px solid var(--rule); }
+  .brand { font-weight: 700; letter-spacing: 0.02em; }
+  .brand span { color: var(--gold); }
+  header.doc-head a { color: var(--ink-dim); font-size: 0.9em; }
+  h1 { font-size: clamp(1.5rem, 4vw, 2rem); margin: 22px 0 4px; }
+  h2 { font-size: 1.12rem; margin: 30px 0 6px; color: var(--gold); }
+  p, li { color: var(--ink); }
+  .muted { color: var(--ink-dim); font-size: 0.9em; margin-top: 0; }
+  ul { padding-left: 1.2em; }
+  li { margin: 4px 0; }
+  code { background: rgba(7, 16, 34, 0.6); border: 1px solid var(--rule); border-radius: 4px; padding: 0.05em 0.35em; font-size: 0.92em; }
+  a { color: var(--gold); }
+  .callout { background: rgba(7, 16, 34, 0.5); border: 1px solid var(--rule); border-left: 3px solid var(--gold); border-radius: 6px; padding: 12px 16px; margin: 16px 0; }
+  footer.doc-foot { margin-top: 40px; padding-top: 14px; border-top: 1px solid var(--rule); color: var(--ink-dim); font-size: 0.9em; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header class="doc-head">
+    <div class="brand">Regicide<span>·</span>multi</div>
+    <a href="/">← back to the table</a>
+  </header>
+
+  <h1>Privacy policy</h1>
+  <p class="muted">Last updated 27 November 2026</p>
+
+  <div class="callout">
+    <strong>The short version.</strong> Regicide is a card game you can play without an account.
+    Signing in with Google is <em>optional</em>, and it exists for one reason: to keep a record of
+    the games <em>you</em> played. If you never sign in, nothing is attached to you at all.
+  </div>
+
+  <h2>Playing without signing in</h2>
+  <p>
+    No account, no identity, nothing to find later. The game still needs to remember a run while
+    you are playing it, so the server keeps the game state in memory and writes it to disk as it
+    goes — that is what lets you refresh the page or survive a reconnect. That record is keyed by
+    a random identifier in your browser's local storage, not by a person. It is deleted when the
+    run is over, and abandoned runs expire.
+  </p>
+
+  <h2>If you do sign in</h2>
+  <p>Google tells us three things, and we keep two of them:</p>
+  <ul>
+    <li>
+      <strong>A Google account identifier</strong> — an opaque number Google assigns to your
+      account. We store this. It is how the game recognises you on your next visit, and it is the
+      only thing that ties games to you.
+    </li>
+    <li>
+      <strong>Your name</strong> — stored as your display name, which is what other players see on
+      the leaderboard and at a table. You can change it in the game at any time, and a later
+      sign-in will never overwrite your choice.
+    </li>
+    <li>
+      <strong>Your email address</strong> — <strong>not stored</strong>. The game has no mailing
+      list, sends no notifications by email, and has no use for the address. Google includes it in
+      the sign-in response and it is discarded.
+    </li>
+  </ul>
+  <p>
+    We never see your Google password. Sign-in happens on Google's own page; the game receives
+    only the result. Your avatar picture is referenced by a link Google provides and is not copied
+    onto the server.
+  </p>
+
+  <h2>What is recorded about a game</h2>
+  <p>Only when you were signed in <em>before</em> the run began:</p>
+  <ul>
+    <li>How many games you played, and how many you won or lost.</li>
+    <li>For solo games: how many you finished with all Jesters intact (gold), one spent (silver), or two (bronze).</li>
+    <li>Games played at a table (2, 3 or 4 players) are counted as table games.</li>
+    <li>Runs with non-standard rules are counted separately, because they are not the same game.</li>
+  </ul>
+  <p>
+    A run you started signed out is never counted, even if you sign in at the end. There is no way
+    to claim a game after the fact: the account is bound when the run is created, and no import,
+    migration or backfill exists. This is on purpose — a record you can add to retroactively is a
+    record that means nothing.
+  </p>
+  <p>
+    A game played with a <strong>named seed</strong> goes to neither the leaderboard nor your personal
+    record, because a named seed can be replayed until it goes well.
+  </p>
+
+  <h2>What is not collected</h2>
+  <ul>
+    <li>No advertising, no advertising identifiers, and no advertising of any kind.</li>
+    <li>
+      <strong>The game itself loads nothing from another company.</strong> No analytics library of
+      its own, no tracking scripts, no third-party JavaScript, no external fonts, no embedded video.
+    </li>
+    <li>
+      <strong>Cloudflare counts page views.</strong> The site is served through Cloudflare's network,
+      and Cloudflare adds a small cookieless beacon to measure aggregate traffic: how many people
+      visited, not who they are. It sets no cookie, follows nobody between sites, and is never
+      combined with your account. It is the one script on the page that is not ours.
+    </li>
+    <li>No location, no device fingerprinting, no contact list, no address book access.</li>
+    <li>No payment information. The game is free; there is nothing to buy, wager or pay out.</li>
+    <li>No email address, as above.</li>
+  </ul>
+
+  <h2>Cookies and storage</h2>
+  <ul>
+    <li>
+      <strong>Two cookies, both only when you sign in.</strong> The first holds a signed statement of
+      who you are, so the server can recognise you. The second (<code>regicide_oauth</code>) exists
+      for about ten minutes during the sign-in redirect itself; it carries the value that proves the
+      callback came from the sign-in you started, and it is deleted as soon as the flow finishes.
+      Both are <code>HttpOnly</code> (JavaScript cannot read them), <code>SameSite=Lax</code> (they
+      are not sent from other sites), and <code>Secure</code> on an HTTPS host.
+    </li>
+    <li>
+      <strong>Local storage in your browser</strong>, for: your table felt and card-theme preferences
+      (<code>regicide.prefs</code>), your sound level and mute (<code>regicide.audio</code>), the
+      identifier of your current run (<code>regicide.sessionId</code>), and two <em>seat credentials</em>
+      for each co-op table you have sat at - one for the chair you are in
+      (<code>regicide.room.&lt;code&gt;.&lt;tab&gt;</code>) and one that lets you step back to a table you
+      left (<code>regicide.room.&lt;code&gt;.return.&lt;tab&gt;</code>). Both are bearer tokens for a
+      chair; both go back to this server as the <code>X-Regicide-Seat</code> header when you act, and
+      neither is sent anywhere else.
+    </li>
+    <li>
+      <strong>Session storage</strong>, for one identifier per browser tab, so two tabs of yours are
+      two different chairs rather than one chair fighting itself.
+    </li>
+    <li>
+      <strong>The History panel is not stored in your browser.</strong> The played cards it shows come
+      from this server's own log of your game; the page asks for them.
+    </li>
+    <li>Nothing else. No advertising cookie, no cross-site tracker, no session replay.</li>
+  </ul>
+
+  <h2>Who can see what</h2>
+  <ul>
+    <li>
+      <strong>Other players</strong> see the display name you choose, your seat at a table, and the
+      cards public to the table. They see your name on the leaderboard and in the hall of fame
+      beside your scores.
+    </li>
+    <li>
+      <strong>Nobody sees your Google identifier</strong>, and there is no email address to see.
+    </li>
+    <li>
+      <strong>The operator</strong> runs the server and can read its data files and logs, in the
+      same way any game host can.
+    </li>
+  </ul>
+  <p>Data is not sold, shared or transferred to any third party.</p>
+
+  <h2>Which outside services are involved</h2>
+  <ul>
+    <li>
+      <strong>Google</strong> — only to sign you in, and only if you choose to. Google's own
+      privacy policy applies to that step.
+    </li>
+    <li>
+      <strong>Cloudflare</strong> — the site is served through Cloudflare's network, which means
+      Cloudflare processes requests, including IP addresses, as any network provider does, and
+      counts page views as described above.
+    </li>
+  </ul>
+  <p>There is no other third party. The game loads nothing from another company's servers.</p>
+
+  <h2>Server logs</h2>
+  <p>
+    The server keeps ordinary logs: requests, errors, and sign-in events. They exist so a problem
+    can be diagnosed. They include IP addresses, because a game server that cannot rate-limit abuse
+    cannot stay up, and they are kept for a short period rather than indefinitely.
+  </p>
+
+  <h2>How long it is kept</h2>
+  <ul>
+    <li>Your account row — for as long as the game runs, or until you ask for it to be removed.</li>
+    <li>Your game record — the same. A personal tally that can be quietly edited is not worth keeping.</li>
+    <li>Anonymous run state — until the run ends, or until it is abandoned and expires.</li>
+  </ul>
+
+  <h2>Your choices</h2>
+  <ul>
+    <li><strong>Change your display name</strong> at any time, in the game, under your account.</li>
+    <li><strong>Sign out</strong> whenever you like. Signing out stops the cookie; it does not delete the account.</li>
+    <li>
+      <strong>Ask for your account and game record to be deleted.</strong> Your name stops appearing
+      on the leaderboard and you can no longer sign in. Records that other players' results depend
+      on — a table you played at — are kept as game history without your name attached to future
+      games.
+    </li>
+    <li><strong>Play without an account entirely.</strong> Everything in the game works without one.</li>
+  </ul>
+  <p>Ask the operator by writing to <a href="mailto:regicide@cobaltorb.com">regicide@cobaltorb.com</a>.</p>
+
+  <h2>Children</h2>
+  <p>The game is not intended for anyone under 13.</p>
+
+  <h2>Changes</h2>
+  <p>
+    If this policy changes, the date at the top changes with it, and the change is noted in the
+    game's credits. A change that widens what is collected will not be applied to games you already
+    played.
+  </p>
+
+  <h2>Contact</h2>
+  <p><a href="mailto:regicide@cobaltorb.com">regicide@cobaltorb.com</a></p>
+
+  <footer class="doc-foot">
+    See also the <a href="/terms">terms of service</a>.
+  </footer>
+</div>
+</body>
+</html>

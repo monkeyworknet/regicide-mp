@@ -45,7 +45,9 @@ func legalFor(obs Observation) []engine.Action {
 				out = append(out, engine.PayDamage{CardIDs: []engine.CardID{c.ID}})
 			}
 		}
-		if obs.Required <= 0 {
+		// Closing the payment is legal only while over-paying is enabled. In a default
+		// game the engine ends step 4 by itself the moment the bill is covered.
+		if obs.EndPaymentLegal {
 			out = append(out, engine.EndPayment{})
 		}
 		return out
@@ -172,7 +174,9 @@ type playOutcome struct {
 	spent     int
 	rest      []engine.Card
 	payCost   int // the cheapest payment the rest of the hand can make
+	payCards  int // how many cards that payment spends, the unit HandDeep reads
 	payable   bool
+	need      int  // the bill this play leaves for step 4, after its own shield and draws
 	unlock    bool // a Jester in the play, cancelling the royal's immunity
 }
 
@@ -298,7 +302,8 @@ func evaluatePlay(obs Observation, play engine.Play, w Weights) playOutcome {
 	if need < 0 {
 		need = 0
 	}
-	out.payCost, out.payable = cheapestPayment(out.rest, need, w, obs.Enemy.Suit, obs.ImmunityCancelled)
+	out.need = need
+	out.payCost, out.payCards, out.payable = cheapestPayment(out.rest, need, w, obs.Enemy.Suit, obs.ImmunityCancelled)
 	return out
 }
 
@@ -331,9 +336,13 @@ func (w Weights) paymentValue(c engine.Card, blocked engine.Suit, cancelled bool
 	return float64(c.DiscardValue()) * m
 }
 
-func cheapestPayment(hand []engine.Card, need int, w Weights, blocked engine.Suit, cancelled bool) (int, bool) {
+// cheapestPayment returns the weighted cost of the cheapest way to cover need, the number of
+// cards that payment spends, and whether the hand can cover it at all. The card count is
+// returned because "how many cards does this leave me" is a question in cards, and the
+// evaluator used to answer it by dividing the weighted cost by four (review F10, 1.0.0).
+func cheapestPayment(hand []engine.Card, need int, w Weights, blocked engine.Suit, cancelled bool) (cost, cards int, ok bool) {
 	if need <= 0 {
-		return 0, true
+		return 0, 0, true
 	}
 	if len(hand) > 16 {
 		// Not reachable in Regicide, but never exponentiate on an unbounded input.
@@ -342,9 +351,9 @@ func cheapestPayment(hand []engine.Card, need int, w Weights, blocked engine.Sui
 			total += c.DiscardValue()
 		}
 		if total < need {
-			return total, false
+			return total, len(hand), false
 		}
-		return need, true
+		return need, 1, true
 	}
 	bestCost, bestCount := -1.0, -1
 	n := len(hand)
@@ -371,13 +380,23 @@ func cheapestPayment(hand []engine.Card, need int, w Weights, blocked engine.Sui
 		}
 	}
 	if bestCost < 0 {
+		// Unpayable: the bill cannot be met from this hand at all. The cost is the whole
+		// hand, and the card count is the whole hand too, deliberately.
+		//
+		// A review proposed returning 0 cards here. That is worse than wrong: HandDeep is
+		// `len(rest) - payCards`, so 0 would tell the evaluator that an unpayable line keeps
+		// every card, and the line that loses the game would score BEST on hand depth. The
+		// loss is not silent either — evaluatePlay's caller checks payable/out.payable and the
+		// MacroKeep term stamps a hard loss — so this path only has to be monotone, and
+		// "you spend everything" is the honest reading. Pinned by
+		// TestUnpayableSpendsTheWholeHand.
 		total := 0
 		for _, c := range hand {
 			total += c.DiscardValue()
 		}
-		return total, false
+		return total, len(hand), false
 	}
-	return int(math.Round(bestCost)), true
+	return int(math.Round(bestCost)), bestCount, true
 }
 
 // paymentCards returns the cheapest set of cards that covers need: least total value
@@ -425,7 +444,21 @@ func paymentCards(hand []engine.Card, need int, w Weights, blocked engine.Suit, 
 // Weights are the policy's judgement, in one place so the bench can tune them rather
 // than a hunch being buried in an if-statement.
 type Weights struct {
-	Kill        float64 // ending the royal, which also cancels the payment
+	Kill float64 // ending the royal, which also cancels the payment
+	// KillHandoff penalises taking a kill with a thin hand. It is measured against the
+	// RICHEST other seat, not the next seat, and it does not hand anything over: the rules
+	// give the next turn to the killer whatever this term decides (R-034). So read it as
+	// "do not be the one left holding an empty hand when someone else could take the turn",
+	// which is a flat penalty on killing with fewer cards than a teammate has.
+	KillHandoff float64
+	// MacroKeep turns a play into a macro-action: the play is scored on the hand left after
+	// the payment it forces, not on the hand before it. A play and the bill it leaves behind
+	// are one decision, and scoring only the play is how a policy talks itself into a hand
+	// that cannot pay. Zero keeps the old, play-only scoring.
+	MacroKeep float64
+	// MacroLoss is charged once when the play leaves a bill this hand cannot cover at all.
+	// It is a hard line rather than a gradient: an unpayable turn loses the game.
+	MacroLoss   float64
 	Shield      float64 // each point of attack a spade removes from the bill
 	Heal        float64 // each card a heart puts back under the tavern
 	Draw        float64 // each card a diamond draws
@@ -603,6 +636,25 @@ func greedyWith(obs Observation, w Weights) engine.Action {
 			if w.DelayKill > 0 && obs.Required == 0 {
 				score -= w.DelayKill
 			}
+			if w.KillHandoff > 0 {
+				// The killer's hand AFTER its own play: the cards it spent are gone, and the
+				// cards the play draws arrive. Omitting the draws under-counted the killer by
+				// one card per draw, and a diamond kill draws round-robin from the acting seat,
+				// so it receives at least as many as anybody else (review F8, 1.0.0).
+				killerRemaining := len(out.rest) + out.drawSelf
+				maxOther := 0
+				for i, c := range obs.HandCounts {
+					if i == obs.Seat {
+						continue
+					}
+					if c > maxOther {
+						maxOther = c
+					}
+				}
+				if maxOther > killerRemaining {
+					score -= float64(maxOther-killerRemaining) * w.KillHandoff
+				}
+			}
 		}
 		// A shield is not worth one payment: it reduces the bill on every remaining turn
 		// against this royal. Estimate those turns from the health left and the damage a
@@ -662,11 +714,40 @@ func greedyWith(obs Observation, w Weights) engine.Action {
 			}
 		}
 		score += selfValue * w.DrawSelf
+
+		// The macro-action: what this play actually leaves in the hand, once the bill it
+		// creates has been paid. Everything below that values "cards kept" values this,
+		// because the cards kept are only worth anything if the table can still pay.
+		after := out.rest
+		unpayable := false
+		if w.MacroKeep > 0 && !out.kills && out.need > 0 {
+			// out.need is the bill THIS PLAY LEAVES (attack − shield − the play's own spade
+			// shield − the DrawCover credit), the same figure the payable test uses. This
+			// used obs.Required, the bill before the play, so a spade play that covered half
+			// the attack was still charged the whole of it — and a play the policy had
+			// already judged payable could be stamped a hard loss (review F9, 1.0.0).
+			paid := paymentCards(out.rest, out.need, w, obs.Enemy.Suit, obs.ImmunityCancelled)
+			if len(paid) == 0 {
+				// No subset of what is left covers the bill: this line loses the game on the
+				// spot, so it is charged as a hard loss rather than priced.
+				unpayable = true
+			} else {
+				after = removeCards(out.rest, paid)
+			}
+		}
 		if w.DiamondRest > 0 {
-			for _, c := range out.rest {
+			for _, c := range after {
 				if c.Suit == engine.Diamonds {
 					score += float64(c.PlayValue()) * w.DiamondRest
 				}
+			}
+		}
+		if w.MacroKeep > 0 && !out.kills {
+			for _, c := range after {
+				score += float64(c.DiscardValue()) * w.MacroKeep
+			}
+			if unpayable {
+				score -= w.MacroLoss
 			}
 		}
 		if w.LastDiamond > 0 {
@@ -755,7 +836,11 @@ func greedyWith(obs Observation, w Weights) engine.Action {
 				score -= float64(c.PlayValue()) * w.RoyalInPlay / 10
 			}
 		}
-		score += float64(len(out.rest)-out.payCost/4) * w.HandDeep
+		// Cards kept, in cards: len(rest) minus the cards the cheapest cover would spend.
+		// This used to divide the WEIGHTED payment cost by four, so paying in diamonds read
+		// as spending three times the cards it spends and re-weighted "cards kept" by the
+		// suit order (review F10, 1.0.0).
+		score += float64(len(out.rest)-out.payCards) * w.HandDeep
 		score += float64(obs.Tavern+out.heal) * w.Tavern
 		if w.BlockPenalty > 0 {
 			next := 0
@@ -826,14 +911,59 @@ func greedyWith(obs Observation, w Weights) engine.Action {
 	return engine.EndPayment{}
 }
 
+// removeCards returns hand without the named cards, leaving the original untouched.
+func removeCards(hand, drop []engine.Card) []engine.Card {
+	if len(drop) == 0 {
+		return hand
+	}
+	gone := make(map[engine.CardID]bool, len(drop))
+	for _, c := range drop {
+		gone[c.ID] = true
+	}
+	out := make([]engine.Card, 0, len(hand))
+	for _, c := range hand {
+		if !gone[c.ID] {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
 func greedyPayment(obs Observation, w Weights) engine.Action {
 	need := obs.Required
 	if need <= 0 {
-		return engine.EndPayment{}
+		// The bill is already settled. Closing the payment is right when the rules allow
+		// it; otherwise the engine has ended the turn and there is nothing to close.
+		if obs.EndPaymentLegal {
+			return engine.EndPayment{}
+		}
+		return paymentFallback(obs)
 	}
 	cards := paymentCards(obs.Hand, need, w, obs.Enemy.Suit, obs.ImmunityCancelled)
 	if len(cards) == 0 {
-		return engine.EndPayment{}
+		// The hand cannot cover the attack. Solo window B exists for exactly this: the
+		// refill is the intended answer, and the engine refuses a payment here.
+		return paymentFallback(obs)
 	}
 	return engine.PayDamage{CardIDs: ids(cards)}
+}
+
+// paymentFallback answers step 4 when no payment can settle the bill. It spends the
+// Jester when the window is open, because a refill is the only thing that can still
+// save the turn, and otherwise names the cheapest card so the engine can end the game
+// with a real action rather than a refusal.
+func paymentFallback(obs Observation) engine.Action {
+	if obs.FlipLegal {
+		return engine.FlipJester{}
+	}
+	if len(obs.Hand) > 0 {
+		cheapest := obs.Hand[0]
+		for _, c := range obs.Hand[1:] {
+			if c.DiscardValue() < cheapest.DiscardValue() {
+				cheapest = c
+			}
+		}
+		return engine.PayDamage{CardIDs: []engine.CardID{cheapest.ID}}
+	}
+	return engine.EndPayment{}
 }

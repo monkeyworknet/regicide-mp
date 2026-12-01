@@ -27,7 +27,6 @@ const (
 	// subQueue bounds one subscriber's backlog. A client that cannot keep up loses
 	// old frames, never the newest: at 10 Hz a 32-frame buffer is three seconds.
 	subQueue = 32
-	// presenceHz is how often the coalesced pointer frame goes out.
 	// presenceEvery is the heartbeat for dots that are not moving. A moving cursor is
 	// flushed immediately by setCursorNudge, so this only has to keep the frame warm.
 	presenceEvery = 60 * time.Millisecond
@@ -264,7 +263,7 @@ func (h *hub) renumber(remap map[int]int) {
 	h.cursors = moved
 }
 
-// runHub owns the clock for one room: a coalesced presence frame every 100 ms while
+// runHub owns the clock for one room: a coalesced presence frame every 60 ms while
 // anyone is listening. One goroutine per room, not per subscriber, so a table of four
 // costs one ticker.
 func (s *Store) runHub(sess *Session, h *hub) {
@@ -286,10 +285,14 @@ func (s *Store) runHub(sess *Session, h *hub) {
 			// was sitting right there — and a spectator's watch id expired after 60 s,
 			// after which ProjectForWatcher refuses and the spectator's board freezes
 			// for good, still showing a live table.
-			if s.touchSubscribers(sess, subs) {
+			hostChanged, reclaimed := s.touchSubscribers(sess, subs)
+			if hostChanged {
 				// The crown moved while everyone was streaming: tell the table. Publish
 				// takes sess.mu, so it must happen after touchSubscribers released it.
 				s.Publish(sess, "host")
+			}
+			if reclaimed {
+				s.Publish(sess, "bot")
 			}
 			// The tick is the only regular clock a streaming table has, so it is where a
 			// seat that went quiet gets its bot. Without this the 60-second recovery
@@ -434,8 +437,21 @@ func statePayload(p Projection, seat int, reason string) map[string]any {
 		"lobby": p.Lobby,
 		"room":  p.Room,
 	}
+	// The frame names its room, because the browser's adopt() drops an answer that
+	// belongs to a table the tab has left. A frame without a code could only be trusted
+	// by position: a stream still closing when the player opened another table would
+	// apply the old board to the new one (C1.3).
+	if p.Room != nil {
+		payload["code"] = p.Room.Code
+	}
 	if p.HasGame {
 		payload["state"] = p.State
+	}
+	// The table's saved state is behind a seat: it will catch up on the next action,
+	// whose snapshot is a confirmed write. A spectator's projection never carries it
+	// (T2.4).
+	if p.StateBehind {
+		payload["stateBehind"] = true
 	}
 	if reason != "" {
 		payload["reason"] = reason
@@ -701,13 +717,15 @@ func (s *Server) handleCursor(w http.ResponseWriter, r *http.Request, sess *Sess
 
 // touchSubscribers refreshes presence for everyone whose stream is still open: a seat
 // through TouchSeat's own path, a spectator through its watch id. It runs once per
-// presence tick, so a table of four costs four timestamp writes per 100 ms.
-func (s *Store) touchSubscribers(sess *Session, subs []subFrame) (hostChanged bool) {
+// presence tick, so a table of four costs four timestamp writes per 60 ms. An open
+// stream also reclaims a bot seat the way TouchSeat does: its owner is present, so a
+// rematch lobby cannot hand their chair to a newcomer (P1-1).
+func (s *Store) touchSubscribers(sess *Session, subs []subFrame) (hostChanged, reclaimed bool) {
 	now := s.now()
 	sess.mu.Lock()
-	defer sess.mu.Unlock()
 	if sess.Room == nil {
-		return false
+		sess.mu.Unlock()
+		return false, false
 	}
 	for _, f := range subs {
 		if f.watch != "" {
@@ -719,12 +737,33 @@ func (s *Store) touchSubscribers(sess *Session, subs []subFrame) (hostChanged bo
 		// A dealt game never renumbers, and a lobby compaction remaps the subscriber
 		// in the same call that removes the chair, so the seat is a valid index here.
 		if f.seat >= 0 && f.seat < len(sess.Room.Seats) {
-			sess.Room.Seats[f.seat].LastSeen = now
+			rs := &sess.Room.Seats[f.seat]
+			rs.LastSeen = now
+			// The subscriber list was snapshotted before sess.mu was taken. A leave or
+			// kick landing in that gap cleared the token, so that chair is not the
+			// owner coming back and must stay free for a join.
+			if rs.Bot && rs.TokenHash != "" {
+				rs.Bot = false
+				rs.Left = false
+				reclaimed = true
+			}
 		}
 	}
 	sess.UpdatedAt = now
+	var start bool
+	var stop, done chan struct{}
+	if reclaimed {
+		start, stop, done = reconcileBotsLocked(sess)
+		sess.Seq++
+		s.enqueuePersistLocked(sess)
+	}
 	// Presence is the heartbeat, so it is also the only regular place where a host who
 	// walked away can be noticed: the SSE client never polls, and an election that only
 	// ran on a GET never ran at all (X1).
-	return s.electHostLocked(sess, now)
+	hostChanged = s.electHostLocked(sess, now)
+	sess.mu.Unlock()
+	if reclaimed {
+		goStartBot(s, sess, start, stop, done)
+	}
+	return hostChanged, reclaimed
 }

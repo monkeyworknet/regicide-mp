@@ -545,7 +545,7 @@ func TestStreamIsTheHeartbeat(t *testing.T) {
 	}
 
 	// Ten minutes pass on the server's clock while both streams stay open. The hub
-	// ticks every 100 ms, so two ticks are enough to prove it is refreshing.
+	// ticks every 60 ms (presenceEvery), so two ticks are enough to prove it is refreshing.
 	nowNs.Store(base.Add(10 * time.Minute).UnixNano())
 	time.Sleep(250 * time.Millisecond)
 
@@ -690,5 +690,25 @@ func TestStreamOnAClosedHubSaysGoodbye(t *testing.T) {
 	body, _ := io.ReadAll(io.LimitReader(res.Body, 1024))
 	if !strings.Contains(string(body), "event: bye") {
 		t.Fatalf("first frame was not a goodbye: %q", string(body))
+	}
+}
+
+// TestStreamFrameCarriesItsRoomCode pins the field the browser's adopt() needs: a frame
+// without a room code can only be trusted by position, so a stream still closing when
+// the player opened another table would apply the old board to the new one (C1.3).
+func TestStreamFrameCarriesItsRoomCode(t *testing.T) {
+	p := Projection{
+		Seq:   7,
+		Lobby: false,
+		Room:  &publicRoom{Code: "ABCDE"},
+	}
+	frame := statePayload(p, 1, "")
+	if got, _ := frame["code"].(string); got != "ABCDE" {
+		t.Fatalf("frame code = %q, want ABCDE", got)
+	}
+
+	// A payload with no room (a solo stream) must not invent one.
+	if _, ok := statePayload(Projection{Seq: 1}, 0, "")["code"]; ok {
+		t.Fatal("a roomless frame must carry no code")
 	}
 }

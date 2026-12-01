@@ -679,24 +679,6 @@ func TestR044_YieldRejectedByDefault(t *testing.T) {
 	}
 }
 
-func TestR045_YieldSkipsStepsTwoAndThree(t *testing.T) {
-	g := scenario(t, func(g *Game) {
-		g.Rules.AllowSoloYield = true
-		setEnemy(g, t, "JC") // attack 10
-		g.Players[0].Hand = cards(t, "10C", "2C")
-	})
-	g, _ = apply(t, g, Yield{})
-	if g.Damage != 0 {
-		t.Errorf("damage = %d, want 0 (no play happened)", g.Damage)
-	}
-	if g.Step4Required != 10 {
-		t.Errorf("required = %d, want 10", g.Step4Required)
-	}
-	if !g.inStep4() {
-		t.Errorf("phase = %s, want a step-4 phase", g.Phase)
-	}
-}
-
 func TestR046_WinOnFinalEnemy(t *testing.T) {
 	g := scenario(t, func(g *Game) {
 		g.Enemy = parseCard(t, "KD")

@@ -81,11 +81,19 @@ function ariaLabel(card) {
 // cardElement builds the button for one card.
 // A Jester has no face in the deck art: its face comes from the joker catalogue, so
 // every place that draws one (hand, zoom sheet, peek) must pass the same pick.
+// `loading` is the face image's loading hint. It defaults to 'lazy' by scope: the piles,
+// the card grid and the zoom sheet draw art the hand has already fetched and cached, or
+// that a reveal bubble already fetched — in co-op those seats' played and discarded cards
+// never sat in this tab's hand. They are not off-screen — the discard and played faces
+// sit above the hand — so position is not the reason. The two faces that need art at
+// first paint — the hand and the enemy royal — pass 'eager'. Eager is the browser default
+// and is asked for by leaving the attribute off, so a face that is meant to paint now
+// carries no `loading` at all.
 export function isJesterId(id) {
   return id === 'J1' || id === 'J2';
 }
 
-export function cardElement(card, { theme = 'official', selected = false, state = '', size = '', jokers = null } = {}) {
+export function cardElement(card, { theme = 'official', selected = false, state = '', size = '', jokers = null, loading = 'lazy' } = {}) {
   const info = themeInfo(theme);
   const btn = document.createElement('button');
   btn.type = 'button';
@@ -105,7 +113,7 @@ export function cardElement(card, { theme = 'official', selected = false, state 
   img.className = 'card-img';
   img.alt = ariaLabel(card);
   img.decoding = 'async';
-  img.loading = 'lazy';
+  if (loading !== 'eager') img.loading = loading;
   // J1 and J2 can carry different faces; the player picks each in Settings.
   img.src = isJesterId(card.id)
     ? jesterArt(theme, jokers)[String(card.id).toUpperCase() === 'J2' ? 1 : 0]

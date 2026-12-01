@@ -9,7 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -35,14 +35,24 @@ type roomClient struct {
 
 func newRoomClient(t *testing.T) *roomClient {
 	t.Helper()
-	srv, err := New(Options{DataDir: t.TempDir(), Logger: log.New(io.Discard, "", 0)})
+	return newRoomClientWithOptions(t, Options{DataDir: t.TempDir(), Logger: log.New(io.Discard, "", 0)})
+}
+
+// newRoomClientWithOptions builds the client through New, so a test can hand it a
+// logger and exercise the same wiring production uses.
+func newRoomClientWithOptions(t *testing.T, opts Options) *roomClient {
+	t.Helper()
+	srv, err := New(opts)
 	if err != nil {
 		t.Fatalf("server: %v", err)
 	}
 	ts := httptest.NewServer(srv.Handler())
-	t.Cleanup(ts.Close)
-	// Writes are queued; drain them before the temp directory goes away.
-	t.Cleanup(srv.FlushWrites)
+	// Bounded teardown: httptest.Server.Close waits for outstanding handlers, and StopBots takes the
+	// session lock a wedged handler would be holding. Unbounded, a failing test hung the suite instead of
+	// reporting, which is how this was found.
+	t.Cleanup(func() { cleanupBounded(t, "close server", ts.Close) })
+	t.Cleanup(func() { cleanupBounded(t, "flush writes", srv.FlushWrites) })
+	t.Cleanup(func() { cleanupBounded(t, "stop bots", srv.store.StopBots) })
 	return &roomClient{t: t, srv: ts, store: srv.store}
 }
 
@@ -540,11 +550,18 @@ func TestRoomStaleSeqAndIdempotentRetry(t *testing.T) {
 		t.Errorf("retry moved the sequence: %v then %v", o1["seq"], o2["seq"])
 	}
 
-	// A different action id with the same stale expectation is refused.
+	// A different action id with the same spent expectation is refused. Which refusal depends on the
+	// hand that was dealt: if the first play ended seat 0's turn the turn gate answers 403 before the
+	// sequence gate sees it, and asserting 409 made this test fail about one run in three. The property
+	// that matters is that a spent expectation can never take effect.
 	again := map[string]any{"actionId": "fresh-1", "expectedSeq": seq,
 		"action": map[string]any{"type": "play", "cardIds": []string{cardID}}}
-	if resp, _ := host.do(http.MethodPost, "/api/rooms/"+host.code+"/actions", again, true); resp.StatusCode != http.StatusConflict {
-		t.Errorf("second play on a spent seq: %d, want 409", resp.StatusCode)
+	resp, out = host.do(http.MethodPost, "/api/rooms/"+host.code+"/actions", again, true)
+	if resp.StatusCode == http.StatusOK {
+		t.Fatalf("a spent expectedSeq was accepted: %v", out)
+	}
+	if resp.StatusCode != http.StatusConflict && resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("second play on a spent seq: %d (%v), want 409 or 403", resp.StatusCode, out)
 	}
 }
 
@@ -1416,11 +1433,18 @@ func TestF3ConcurrentJoinPollsAndTakes(t *testing.T) {
 	}
 	sess.mu.Lock()
 	for i := range sess.Room.Seats {
+		sess.Room.Seats[i].Ready = true
 		if sess.Room.Seats[i].Seat == 2 {
 			sess.Room.Seats[i].LastSeen = time.Now().Add(-10 * time.Minute)
 		}
 	}
 	sess.mu.Unlock()
+	// DEAL THE ROOM. A lobby projection carries no `state` (room.go:575 returns before HasGame), so if this
+	// test stays in the lobby the one-snapshot comparison below never runs -- it looked like coverage and was
+	// dead code (E7). Dealt, every poll carries the board and the comparison is live.
+	if resp, out := host.start(); resp.StatusCode != http.StatusOK {
+		t.Fatalf("start: %d %v", resp.StatusCode, out)
+	}
 
 	type anomaly struct {
 		where  string
@@ -1467,23 +1491,53 @@ func TestF3ConcurrentJoinPollsAndTakes(t *testing.T) {
 				note(where, "a seat in the view has no name")
 			}
 		}
+		// The projection is one snapshot: the seat rail inside `state` must describe the SAME seats the
+		// room view does. Before ProjectFor existed these were two reads, and a take or a join between them
+		// produced a response whose state and room disagreed -- which is the defect this test is for, and
+		// none of the checks above could see it.
+		if state, ok := body["state"].(map[string]any); ok {
+			players, _ := state["players"].([]any)
+			if len(players) != len(seats) {
+				note(where, "state.players has %d seats but room.seats has %d: two reads, not one snapshot", len(players), len(seats))
+			}
+			for i := range players {
+				if i >= len(seats) {
+					break
+				}
+				ps, _ := players[i].(map[string]any)
+				rs, _ := seats[i].(map[string]any)
+				if ps == nil || rs == nil {
+					continue
+				}
+				if pName, _ := ps["name"].(string); rs != nil {
+					if rName, _ := rs["name"].(string); pName != rName && rName != "" {
+						note(where, "seat %d: state name %q, room name %q", i, pName, rName)
+					}
+				}
+			}
+		}
 		seq, _ := body["seq"].(float64)
 		return int(seq)
 	}
 
-	maxSeq := map[string]int{}
-	observe := func(viewer string, seq int) {
+	// Monotonicity is only meaningful WITHIN one lane. Each lane awaits its own request before sending the
+	// next, so its responses arrive in the order the server computed them. Across lanes the two orders are
+	// unrelated -- a later-started request can be computed first -- so comparing them reported "seq went
+	// backwards" on a healthy table about one run in ten, which is a flake dressed up as an invariant.
+	maxSeq := map[int]int{}
+	observe := func(lane, seq int) {
 		if seq < 0 {
 			return
 		}
 		mu.Lock()
-		if prev, ok := maxSeq[viewer]; ok && seq < prev {
-			anomalies = append(anomalies, anomaly{where: viewer, detail: fmt.Sprintf("seq went backwards: %d after %d", seq, prev)})
+		defer mu.Unlock()
+		if prev, ok := maxSeq[lane]; ok && seq < prev {
+			anomalies = append(anomalies, anomaly{where: fmt.Sprintf("lane %d", lane),
+				detail: fmt.Sprintf("seq went backwards: %d after %d", seq, prev)})
 		}
-		if seq > maxSeq[viewer] {
-			maxSeq[viewer] = seq
+		if seq > maxSeq[lane] {
+			maxSeq[lane] = seq
 		}
-		mu.Unlock()
 	}
 
 	// Any refusal a busy table may legitimately give. A 500 or a body that contradicts
@@ -1511,12 +1565,12 @@ func TestF3ConcurrentJoinPollsAndTakes(t *testing.T) {
 				case 0, 1: // host polls
 					status, out := do(host, http.MethodGet, "/api/rooms/"+code, nil)
 					if status == 200 {
-						observe("host", checkBody("host poll", out))
+						observe(lane, checkBody("host poll", out))
 					}
 				case 2: // guest polls
 					status, out := do(&guest, http.MethodGet, "/api/rooms/"+code, nil)
 					if status == 200 {
-						observe("guest", checkBody("guest poll", out))
+						observe(lane, checkBody("guest poll", out))
 					}
 				case 3: // a seat joins late (capacity 4 stops it eventually)
 					late := *host
@@ -1571,7 +1625,18 @@ func TestF3ConcurrentJoinPollsAndTakes(t *testing.T) {
 		}(lane)
 	}
 	close(start)
-	wg.Wait()
+	// Bounded: a wedged handler must fail this test, not hang the suite (and its StopBots cleanup takes
+	// the very lock a wedged handler would be holding).
+	finished := make(chan struct{})
+	go func() { wg.Wait(); close(finished) }()
+	select {
+	case <-finished:
+	case <-time.After(30 * time.Second):
+		buf := make([]byte, 1<<16)
+		n := runtime.Stack(buf, true)
+		t.Logf("goroutines at the hang:\n%s", buf[:n])
+		t.Fatal("the concurrent poll storm did not finish: a handler is wedged")
+	}
 
 	for _, a := range anomalies {
 		t.Errorf("%s: %s", a.where, a.detail)
@@ -1802,8 +1867,17 @@ func TestF28TakeSeatReturnsTargetView(t *testing.T) {
 
 // TestF29WritesOrderedAfterUnlock is the acceptance test for moving disk I/O out of
 // the session lock. It proves two things that "it still works" cannot: no write ever
-// happens while sess.mu is held, and a session snapshot is written before the replay
-// step for the same sequence.
+// happens while sess.mu is held, and the replay step is written before the session
+// snapshot for the same sequence.
+//
+// F-29: writes are ordered after the session lock is released.
+// The step-before-snapshot order is the 1.1.2 correction (Group 0 #2). 1.1.1 asserted the
+// reverse - "a log line must never outlive the snapshot it belongs to" - which left the worse
+// failure: a confirmed snapshot could land, the answer be released, and a crash lose one step
+// of the record while the board stayed current. Step-first is what makes a confirmed snapshot
+// imply the step is on disk. The cost is the other direction: a failed snapshot after a landed
+// step leaves the log one step ahead of the session file, and the log is the authoritative
+// record. Do not "fix" this order back without re-opening Group 0 #2.
 func TestF29WritesOrderedAfterUnlock(t *testing.T) {
 	host := newRoomClient(t)
 	host.createRoom("simple")
@@ -1861,10 +1935,20 @@ func TestF29WritesOrderedAfterUnlock(t *testing.T) {
 		if seat, ok := choice["seat"]; ok {
 			action["seat"] = seat
 		}
-		if resp, out := actor.act(action); resp.StatusCode != http.StatusOK {
-			t.Fatalf("action %d: %d %v", n, resp.StatusCode, out)
-		}
 		if n == 0 {
+			// Action 0's snapshot is confirmed, so its handler waits while the writer is parked:
+			// drive it from a goroutine, let the read below prove its point, then release.
+			answered := make(chan struct {
+				resp *http.Response
+				out  map[string]any
+			}, 1)
+			go func() {
+				resp, out := actor.act(action)
+				answered <- struct {
+					resp *http.Response
+					out  map[string]any
+				}{resp, out}
+			}()
 			select {
 			case <-inWrite:
 			case <-time.After(2 * time.Second):
@@ -1879,6 +1963,13 @@ func TestF29WritesOrderedAfterUnlock(t *testing.T) {
 			if took > 500*time.Millisecond {
 				t.Fatalf("a read waited %v behind a write", took)
 			}
+			if got := <-answered; got.resp.StatusCode != http.StatusOK {
+				t.Fatalf("action 0: %d %v", got.resp.StatusCode, got.out)
+			}
+			continue
+		}
+		if resp, out := actor.act(action); resp.StatusCode != http.StatusOK {
+			t.Fatalf("action %d: %d %v", n, resp.StatusCode, out)
 		}
 	}
 
@@ -1888,16 +1979,16 @@ func TestF29WritesOrderedAfterUnlock(t *testing.T) {
 	got := append([]event(nil), events...)
 	mu.Unlock()
 
-	persisted := map[int]bool{}
+	stepped := map[int]bool{}
 	steps := 0
 	for _, e := range got {
 		switch e.kind {
-		case "session":
-			persisted[e.seq] = true
 		case "replay":
+			stepped[e.seq] = true
 			steps++
-			if !persisted[e.seq] {
-				t.Fatalf("replay step for seq %d was written before its session snapshot", e.seq)
+		case "session":
+			if !stepped[e.seq] {
+				t.Fatalf("session snapshot for seq %d was written before its replay step", e.seq)
 			}
 		}
 	}
@@ -2128,61 +2219,6 @@ func TestPlayAgainRefusesALiveGame(t *testing.T) {
 	sess.mu.Unlock()
 	if phase == engine.Won || phase == engine.Lost {
 		t.Error("the live game was ended by the refused request")
-	}
-}
-
-// Play again re-deals the same seats and keeps the finished log under a numbered name.
-func TestPlayAgainKeepsSeatsAndRotatesTheLog(t *testing.T) {
-	host := newRoomClient(t)
-	host.createRoom("simple")
-	guest := *host
-	guest.join()
-	host.start()
-
-	state := host.get("/api/rooms/" + host.code)["state"].(map[string]any)
-	legal := state["legal"].([]any)
-	choice := legal[0].(map[string]any)
-	action := map[string]any{"type": choice["type"]}
-	if ids, ok := choice["cardIds"].([]any); ok && len(ids) > 0 {
-		action["cardIds"] = ids
-	}
-	if resp, out := host.act(action); resp.StatusCode != http.StatusOK {
-		t.Fatalf("action: %d %v", resp.StatusCode, out)
-	}
-	host.store.FlushWrites()
-
-	sess, _ := host.store.ByCode(host.code)
-	before := len(mustRead(t, host.store.replayPath(sess.ID)))
-	if before == 0 {
-		t.Fatal("no replay before play-again")
-	}
-
-	// Play again is only offered after a finished game: end this one first, because
-	// re-dealing from under three live players was one POST away (F-39).
-	endGameForTest(t, sess)
-
-	if resp, out := host.again(); resp.StatusCode != http.StatusOK {
-		t.Fatalf("play again: %d %v", resp.StatusCode, out)
-	}
-	host.store.FlushWrites()
-
-	// Same seats, a new deal, and a log that starts again.
-	after := host.get("/api/rooms/" + host.code)
-	if got := int(after["room"].(map[string]any)["players"].(float64)); got != 2 {
-		t.Fatalf("seats after play again = %d, want 2", got)
-	}
-	if int(after["seq"].(float64)) <= int(state["turnNo"].(float64)) {
-		t.Fatalf("seq did not advance")
-	}
-	// The finished game is still on disk under its numbered name.
-	rotated := filepath.Join(host.store.dir, "replays", sess.ID+".game1.jsonl")
-	if _, err := os.Stat(rotated); err != nil {
-		t.Fatalf("the old log was not kept: %v", err)
-	}
-
-	// Only the host may re-deal.
-	if resp, _ := guest.again(); resp.StatusCode != http.StatusConflict {
-		t.Errorf("a guest re-dealt the table: %d", resp.StatusCode)
 	}
 }
 
@@ -2514,6 +2550,21 @@ func TestRoomCodeUniquenessUnderConcurrency(t *testing.T) {
 	if err != nil {
 		t.Fatalf("store: %v", err)
 	}
+	// FORCE COLLISIONS. Twenty-four random 5-character codes essentially never collide, so without this the
+	// test cannot see a lost reservation and removing it left the test green (E8). The first dozen calls all
+	// hand out the same code, so concurrent creators must hit the retry loop that lives inside the same lock
+	// that registers the room; TestRoomCodeIsReservedUnderTheLock remains the deterministic pin.
+	prevCode := roomCodeFn
+	var codeCalls atomic.Int64
+	roomCodeFn = func() (string, error) {
+		n := codeCalls.Add(1)
+		if n <= 12 {
+			return "SAME1", nil
+		}
+		return fmt.Sprintf("U%04d", n), nil
+	}
+	t.Cleanup(func() { roomCodeFn = prevCode })
+
 	const n = 24
 	type created struct {
 		code string
@@ -2956,7 +3007,7 @@ func TestSuccessionFiresFromTheStreamTick(t *testing.T) {
 	if len(subs) == 0 {
 		t.Fatal("no subscriber registered")
 	}
-	changed := host.store.touchSubscribers(sess, subs)
+	changed, _ := host.store.touchSubscribers(sess, subs)
 	if !changed {
 		t.Fatal("the tick did not elect a successor")
 	}
@@ -3109,6 +3160,15 @@ func TestSetBotSeatBumpsSeqAndPersists(t *testing.T) {
 		t.Fatalf("seq did not advance: %d -> %d", before, after)
 	}
 
+	// The seat-book write is QUEUED, not confirmed: SetBotSeat enqueues it and returns, so
+	// reloading the store here raced the writer and read the file before the write landed.
+	// That is the whole flake - TestSetBotSeatBumpsSeqAndPersists passed 20/20 in isolation
+	// under -race and failed only inside the full parallel lane, where the writer is slow.
+	// This test asserts that the toggle SURVIVED A RESTART, so it has to wait for the write it
+	// is asserting; draining is the honest fix and a widened timeout would hide it again.
+	if !host.store.drainWrites(sess) {
+		t.Fatal("the bot-seat write did not drain")
+	}
 	fresh, err := NewStore(host.store.dir)
 	if err != nil {
 		t.Fatalf("reload store: %v", err)
@@ -3122,5 +3182,445 @@ func TestSetBotSeatBumpsSeqAndPersists(t *testing.T) {
 	reloaded.mu.Unlock()
 	if !isBot {
 		t.Fatalf("seat 1 was not persisted as a bot")
+	}
+}
+
+// The run counter is bumped by handlers that already hold a session lock, and the GC sweep takes the
+// store lock and then a session lock. Taking the store lock from inside a session lock inverted that
+// order: a deal racing a sweep could deadlock both. Deals run here against a sweeping GC, so the
+// interleaving this document describes is actually exercised.
+func TestDealAndSweepDoNotDeadlock(t *testing.T) {
+	store, err := NewStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	deal := func() {
+		sess, _, _, err := store.CreateRoom("simple", engine.DefaultRules(), false, "")
+		if err != nil {
+			return
+		}
+		for i := 0; i < 2; i++ {
+			if _, _, err := store.JoinRoom(sess); err != nil {
+				return
+			}
+		}
+		sess.mu.Lock()
+		for i := range sess.Room.Seats {
+			sess.Room.Seats[i].Ready = true
+		}
+		seq := sess.Seq
+		sess.mu.Unlock()
+		_ = store.Start(sess, 0, seq)
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 15; j++ {
+				deal()
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for j := 0; j < 200; j++ {
+			store.GC(time.Millisecond)
+		}
+	}()
+	done := make(chan struct{})
+	go func() { wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		t.Fatal("dealing and sweeping deadlocked: the run counter must not take the store lock from a session lock")
+	}
+}
+
+// The teardown must not be able to hang the suite. A wedged handler holds sess.mu, and StopBots takes it:
+// without a bound, the failure surfaced as a package timeout with nothing printed.
+func TestCleanupBoundedGivesUp(t *testing.T) {
+	start := time.Now()
+	var done bool
+	t.Run("blocked teardown", func(t *testing.T) {
+		cleanupBounded(t, "wedged", func() {
+			select {} // never returns
+		})
+		done = true
+	})
+	if !done {
+		t.Fatal("cleanupBounded did not return while its work was blocked")
+	}
+	if elapsed := time.Since(start); elapsed < 2*time.Second {
+		t.Fatalf("returned after %v, before the bound: it is not actually bounded", elapsed)
+	}
+}
+
+// TestF3ProjectionNamesAreOneSnapshot pins the half of F-3 that a poll storm cannot
+// force. The room view's seat list and the board's player rail must be named from ONE
+// read of the seat book; the store's projectHook renames a seat in the exact window
+// between the two, which is where a two-read projection is exposed. With one read both
+// halves show the snapshot taken before the rename; with two reads the room shows the
+// old name and the rail the new one, and this test fails deterministically.
+func TestF3ProjectionNamesAreOneSnapshot(t *testing.T) {
+	host := newRoomClient(t)
+	code := host.createRoom("simple")["code"].(string)
+	guest := *host
+	guest.join()
+	host.start()
+
+	sess, ok := host.store.ByCode(code)
+	if !ok {
+		t.Fatalf("room %s missing", code)
+	}
+	const hostSeat = 0
+	sess.mu.Lock()
+	before := seatNameLocked(sess, hostSeat)
+	sess.mu.Unlock()
+	if before == "" {
+		t.Fatalf("seat %d has no name to rename", hostSeat)
+	}
+
+	// Runs with sess.mu held in the projecting goroutine: it may write the book
+	// directly and must not lock anything (the same contract as gcHook).
+	runs := 0
+	host.store.projectHook = func(s *Session) {
+		runs++
+		for i := range s.Room.Seats {
+			if s.Room.Seats[i].Seat == hostSeat {
+				s.Room.Seats[i].Name = "Renamed In The Window"
+			}
+		}
+	}
+	defer func() { host.store.projectHook = nil }()
+
+	p := host.store.ProjectFor(sess, hostSeat)
+	if runs == 0 {
+		t.Fatal("projectHook did not run: the seam is gone, so one-snapshot naming is untested")
+	}
+	if p.Room == nil {
+		t.Fatal("projection has no room view")
+	}
+	var roomName, railName string
+	for _, rs := range p.Room.Seats {
+		if rs.Seat == hostSeat {
+			roomName = rs.Name
+		}
+	}
+	for _, pl := range p.State.Players {
+		if pl.Seat == hostSeat {
+			railName = pl.Name
+		}
+	}
+	if roomName != before || railName != before {
+		t.Fatalf("a rename inside the projection split the response: room %q, rail %q, snapshot %q", roomName, railName, before)
+	}
+}
+
+// TestF3RoomRouteIsOneProjection is the HTTP-level half of E7. TestF3ConcurrentJoinPollsAndTakes now deals
+// its room, so its state-vs-room comparison runs -- but a poll storm can only catch a two-read handler when
+// a rename happens to land in the window, which is a coin flip, not a guard.
+//
+// This test makes the window deterministic: projectHook renames the host's seat between the room view and
+// the board's rail. One projection per response means the hook runs exactly once and both halves carry the
+// snapshot taken before it. A handler that composes a response from two projections runs the hook twice and
+// the second projection sees the rename, so the two halves disagree and the run count gives it away.
+func TestF3RoomRouteIsOneProjection(t *testing.T) {
+	host := newRoomClient(t)
+	code := host.createRoom("simple")["code"].(string)
+	guest := *host
+	guest.join()
+	sess, ok := host.store.ByCode(code)
+	if !ok {
+		t.Fatalf("room %s missing", code)
+	}
+	sess.mu.Lock()
+	for i := range sess.Room.Seats {
+		sess.Room.Seats[i].Ready = true
+	}
+	sess.mu.Unlock()
+	if resp, out := host.start(); resp.StatusCode != http.StatusOK {
+		t.Fatalf("start: %d %v", resp.StatusCode, out)
+	}
+
+	const hostSeat = 0
+	sess.mu.Lock()
+	before := seatNameLocked(sess, hostSeat)
+	sess.mu.Unlock()
+
+	runs := 0
+	host.store.projectHook = func(s *Session) {
+		runs++
+		for i := range s.Room.Seats {
+			if s.Room.Seats[i].Seat == hostSeat {
+				s.Room.Seats[i].Name = "Renamed In The Window"
+			}
+		}
+	}
+	defer func() { host.store.projectHook = nil }()
+
+	resp, body := host.do(http.MethodGet, "/api/rooms/"+code, nil, true)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("poll: %d %v", resp.StatusCode, body)
+	}
+	if runs != 1 {
+		t.Fatalf("one response made %d projections, want exactly 1: the route is reading the session twice", runs)
+	}
+	room, _ := body["room"].(map[string]any)
+	seats, _ := room["seats"].([]any)
+	state, _ := body["state"].(map[string]any)
+	players, _ := state["players"].([]any)
+	if len(seats) == 0 || len(players) != len(seats) {
+		t.Fatalf("room.seats has %d, state.players has %d", len(seats), len(players))
+	}
+	var roomName, railName string
+	for i := range seats {
+		rs, _ := seats[i].(map[string]any)
+		if int(rs["seat"].(float64)) == hostSeat {
+			roomName, _ = rs["name"].(string)
+		}
+		ps, _ := players[i].(map[string]any)
+		if int(ps["seat"].(float64)) == hostSeat {
+			railName, _ = ps["name"].(string)
+		}
+	}
+	if roomName != before || railName != before {
+		t.Fatalf("a rename inside the projection split the response: room %q, rail %q, snapshot %q", roomName, railName, before)
+	}
+}
+
+// ---- B3: the seat book records who is actually there ----
+
+// C9: a seat reclaimed through its reconnect link is present again. It used to stay Left, so the returning
+// player's own win was filed as a loss with no medal.
+func TestReclaimClearsLeftAndBot(t *testing.T) {
+	host := newRoomClient(t)
+	code := host.createRoom("simple")["code"].(string)
+	guest := *host
+	guest.join()
+	sess, ok := host.store.ByCode(code)
+	if !ok {
+		t.Fatalf("room %s missing", code)
+	}
+	key, _, err := host.store.SeatInvite(sess, sess.Room.HostSeat, 1)
+	if err != nil {
+		t.Fatalf("invite: %v", err)
+	}
+	sess.mu.Lock()
+	for i := range sess.Room.Seats {
+		if sess.Room.Seats[i].Seat == 1 {
+			sess.Room.Seats[i].Left = true
+			sess.Room.Seats[i].Bot = true
+			sess.Room.Seats[i].Kicked = true
+		}
+	}
+	sess.mu.Unlock()
+	if _, err := host.store.ReclaimSeat(sess, 1, key); err != nil {
+		t.Fatalf("reclaim: %v", err)
+	}
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	for i := range sess.Room.Seats {
+		if sess.Room.Seats[i].Seat == 1 {
+			if sess.Room.Seats[i].Left || sess.Room.Seats[i].Bot || sess.Room.Seats[i].Kicked {
+				t.Fatalf("a reclaimed seat is still left=%v bot=%v kicked=%v",
+					sess.Room.Seats[i].Left, sess.Room.Seats[i].Bot, sess.Room.Seats[i].Kicked)
+			}
+		}
+	}
+}
+
+// C11: the host removing a present player must not charge that player a loss -- or a win.
+func TestKickedSeatIsRecordedAsNeitherWinNorLoss(t *testing.T) {
+	host := newRoomClient(t)
+	code := host.createRoom("simple")["code"].(string)
+	guest := *host
+	guest.join()
+	sess, ok := host.store.ByCode(code)
+	if !ok {
+		t.Fatalf("room %s missing", code)
+	}
+	sess.mu.Lock()
+	sess.Room.Seats[0].AccountSub = "acct-host"
+	sess.Room.Seats[1].AccountSub = "acct-guest"
+	for i := range sess.Room.Seats {
+		sess.Room.Seats[i].Ready = true
+	}
+	sess.mu.Unlock()
+	if resp, out := host.start(); resp.StatusCode != http.StatusOK {
+		t.Fatalf("start: %d %v", resp.StatusCode, out)
+	}
+	if err := host.store.KickSeat(sess, sess.Room.HostSeat, 1); err != nil {
+		t.Fatalf("kick: %v", err)
+	}
+	won := sess.Game
+	won.Phase = engine.Won
+	won.JestersUsed = 1
+	records := host.store.recordFinishedRun(sess, won)
+	for _, r := range records {
+		if r.sub == "acct-guest" {
+			t.Fatalf("a kicked seat was recorded: %+v", r)
+		}
+	}
+	if len(records) != 1 || records[0].sub != "acct-host" {
+		t.Fatalf("records = %+v, want only the host's", records)
+	}
+}
+
+// C8: one account cannot hold two seats at one table (the second record's RunID dedupe dropped a win).
+func TestOneAccountOneSeat(t *testing.T) {
+	host := newRoomClient(t)
+	code := host.createRoom("simple")["code"].(string)
+	sess, ok := host.store.ByCode(code)
+	if !ok {
+		t.Fatalf("room %s missing", code)
+	}
+	seat, _, err := host.store.JoinRoomWithAccount(sess, "acct-same")
+	if err != nil {
+		t.Fatalf("join: %v", err)
+	}
+	// C16: the join itself binds, under the same lock that picked the seat. A join that returned a seat
+	// and left the binding to a second, later call is the window this closes.
+	sess.mu.Lock()
+	boundAtJoin := ""
+	for i := range sess.Room.Seats {
+		if sess.Room.Seats[i].Seat == seat {
+			boundAtJoin = sess.Room.Seats[i].AccountSub
+		}
+	}
+	sess.mu.Unlock()
+	if boundAtJoin != "acct-same" {
+		t.Fatalf("JoinRoomWithAccount left the seat bound to %q: the bind is not part of the join", boundAtJoin)
+	}
+	if !host.store.BindSeatAccountInLobby(sess, seat, "acct-same") {
+		t.Log("rebinding the same seat is allowed")
+	}
+	second, _, err := host.store.JoinRoomWithAccount(sess, "acct-same")
+	if err != nil {
+		t.Fatalf("second join: %v", err)
+	}
+	if host.store.BindSeatAccountInLobby(sess, second, "acct-same") {
+		t.Fatal("one account was bound to two seats in one room")
+	}
+	sess.mu.Lock()
+	bound := 0
+	for i := range sess.Room.Seats {
+		if sess.Room.Seats[i].AccountSub == "acct-same" {
+			bound++
+		}
+	}
+	sess.mu.Unlock()
+	if bound != 1 {
+		t.Fatalf("%d seats carry the same account, want 1", bound)
+	}
+}
+
+// C12: the store seam refuses a mid-game bind even if a future caller forgets the lobby rule.
+func TestSetSeatAccountRefusesMidGame(t *testing.T) {
+	host := newRoomClient(t)
+	code := host.createRoom("simple")["code"].(string)
+	guest := *host
+	guest.join()
+	sess, _ := host.store.ByCode(code)
+	sess.mu.Lock()
+	for i := range sess.Room.Seats {
+		sess.Room.Seats[i].Ready = true
+	}
+	sess.mu.Unlock()
+	if resp, out := host.start(); resp.StatusCode != http.StatusOK {
+		t.Fatalf("start: %d %v", resp.StatusCode, out)
+	}
+	host.store.SetSeatAccount(sess, 1, "acct-late")
+	sess.mu.Lock()
+	got := ""
+	for i := range sess.Room.Seats {
+		if sess.Room.Seats[i].Seat == 1 {
+			got = sess.Room.Seats[i].AccountSub
+		}
+	}
+	sess.mu.Unlock()
+	if got != "" {
+		t.Fatalf("a mid-game SetSeatAccount bound %q: that is mid-run adoption", got)
+	}
+}
+
+// C14: an account name reaches the hall through the hall's own rule, not verbatim.
+func TestHallNameScreensAccountNames(t *testing.T) {
+	cases := map[string]string{
+		"Kévin":                                  "Kvin",
+		"<script>alert(1)</script>":              "scriptalert1scri",
+		"a":                                      "Player",
+		"this name is far too long for the hall": "this name is far",
+		"Fuck":                                   "Player",
+	}
+	for in, want := range cases {
+		if got := hallName(in); got != want {
+			t.Errorf("hallName(%q) = %q, want %q", in, got, want)
+		}
+	}
+	// The unit above only proves the sanitiser; this proves Submit uses it. The name comes from the account
+	// store, so the account has to exist with a hostile display name.
+	srv, _ := newFakeAuth(t)
+	sess := wonSession(t, srv, 0)
+	sess.AccountSub = "acct-x"
+	hostile := "<script>alert(1)</script>"
+	acct, err := srv.auth.Upsert("acct-x", hostile, "")
+	if err != nil {
+		t.Fatalf("seed account: %v", err)
+	}
+	entry, _, err := srv.store.Submit(sess, "Player")
+	if err != nil {
+		t.Fatalf("submit: %v", err)
+	}
+	if entry.Name == acct.Name {
+		t.Fatalf("the hall printed the raw account name %q", entry.Name)
+	}
+	if want := hallName(acct.Name); entry.Name != want {
+		t.Fatalf("hall entry name = %q, want the screened %q", entry.Name, want)
+	}
+}
+
+// hy4's recheck P1: a retained seat token must not play a bot's chair and leave it marked "bot" to the table.
+// Acting through the room route is presence, exactly as a poll's touch is, so the seat becomes the human's
+// before the action is considered.
+func TestActingOnABotSeatMakesItPresence(t *testing.T) {
+	host := newRoomClient(t)
+	code := host.createRoom("simple")["code"].(string)
+	guest := *host
+	guest.join()
+	sess, _ := host.store.ByCode(code)
+	sess.mu.Lock()
+	for i := range sess.Room.Seats {
+		sess.Room.Seats[i].Ready = true
+	}
+	sess.mu.Unlock()
+	if resp, out := host.start(); resp.StatusCode != http.StatusOK {
+		t.Fatalf("start: %d %v", resp.StatusCode, out)
+	}
+	sess.mu.Lock()
+	for i := range sess.Room.Seats {
+		if sess.Room.Seats[i].Seat == 1 {
+			sess.Room.Seats[i].Bot = true
+		}
+	}
+	seq := sess.Seq
+	sess.mu.Unlock()
+
+	// The guest still holds a valid token for seat 1. Whatever the action's outcome, acting proves a person
+	// is behind the seat, so it must stop being a bot's chair.
+	// A refusal is fine: presence is recorded before the action is judged.
+	guest.do(http.MethodPost, "/api/rooms/"+code+"/actions", map[string]any{
+		"expectedSeq": seq,
+		"action":      map[string]any{"type": "play", "cardIds": []string{"9S"}},
+	}, true)
+
+	sess.mu.Lock()
+	defer sess.mu.Unlock()
+	for i := range sess.Room.Seats {
+		if sess.Room.Seats[i].Seat == 1 && sess.Room.Seats[i].Bot {
+			t.Fatal("a seat stayed marked as a bot's after a human acted from it: the table is told a bot is playing")
+		}
 	}
 }

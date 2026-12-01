@@ -18,7 +18,7 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Browser, sleep } from './browse.mjs';
+import { Browser, sleep } from './user-test/browse.mjs';
 
 const checks = [];
 const check = (name, ok, detail) => {
@@ -157,7 +157,8 @@ try {
   await browser.eval(`document.querySelector('#btn-confirm').click()`);
 
   // Five seconds of silence is a slow link, not a dead one: no chip yet. The 12 s
-  // watchdog is what turns silence into "stopped answering".
+  // watchdog is what turns silence into "reconnecting" — a transport blip, which keeps
+  // the seat (T1.2); only a server-authored verdict may clear it.
   await sleep(5000);
   const early = await browser.eval(`(() => {
     const chip = document.querySelector('#conn-chip');
@@ -175,7 +176,7 @@ try {
       confirm: document.querySelector('#btn-confirm').textContent.trim(),
     };
   })()`);
-  check('drop.chipAppears', stalled.chip && /stopped answering/.test(stalled.text || ''), JSON.stringify(stalled));
+  check('drop.chipAppears', stalled.chip && /Reconnecting/.test(stalled.text || ''), JSON.stringify(stalled));
   check('drop.actionNotAppliedWhileStalled', stalled.hand === before.hand, `hand ${stalled.hand} vs ${before.hand}`);
 
   proxy.setPaused(false);

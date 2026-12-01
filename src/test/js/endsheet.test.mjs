@@ -122,7 +122,7 @@ test('a solo loss without a session has no leaderboard and no replay controls', 
   }, { title: 'Defeat', inRoom: false, seat: 0, hasSession: false });
   assert.deepEqual(ids(model.actions), ['newRun', 'log', 'mainMenu', 'close']);
   assert.deepEqual(ids(group(model, 'log').children), ['history', 'copyLog']);
-  assert.equal(model.lines[0].text, 'You had no card, no Jester and no yield left.');
+  assert.equal(model.lines[0].text, 'You had no card and no Jester left.');
   assert.match(model.seed.note, /server-chosen seed/);
   assert.equal(model.leaderboard, null);
 });
@@ -160,4 +160,38 @@ test('every model action id has a renderer handler in the contract', () => {
   for (const id of seen) assert.ok(END_SHEET_ACTIONS.includes(id), `${id} is not in the action contract`);
   // And the contract has no id the model never produces, which would be dead code.
   for (const id of END_SHEET_ACTIONS) assert.ok(seen.has(id), `${id} is never produced`);
+});
+
+// The copy split is asymmetric on purpose: solo has no yield (D-94), a table does. Both halves are pinned,
+// because a test that only checks one half lets the other drift.
+test('cannot_act: solo has no yield to lose, a table does', () => {
+  const solo = endSheetModel({
+    won: false, lost: true, lostReason: 'cannot_act', turnNo: 12, numPlayers: 1,
+    seedVisible: false, rules: {}, log: [],
+  }, { inRoom: false, seat: 0, hasSession: false });
+  assert.equal(solo.lines[0].text, 'You had no card and no Jester left.');
+
+  // The co-op half: a table HAS a yield, so its copy keeps it. Pinning only the solo half would let the
+  // split drift the other way and nothing would say so.
+  const coop = endSheetModel({
+    won: false, lost: true, lostReason: 'cannot_act', lostSeat: 1, turnNo: 30, numPlayers: 2,
+    seedVisible: false, rules: {}, log: [],
+  }, { inRoom: true, seat: 0, hasSession: false, seats: [{ seat: 0, name: 'Al' }, { seat: 1, name: 'Bo' }] });
+  assert.match(coop.lines[0].text, /no yield left/, coop.lines[0].text);
+});
+
+test('endSheetModel: a short log says so on the download and replay controls', () => {
+  const base = { won: true, players: [{ seat: 0, name: 'A' }] };
+  const full = endSheetModel(base, { title: 't', inRoom: true, isHost: true, seat: 0 });
+  const short = endSheetModel(base, { title: 't', inRoom: true, isHost: true, seat: 0, replayDegraded: true });
+  const labels = (m) => {
+    const log = m.actions.find((a) => a.id === 'log');
+    return (log.children || []).map((c) => c.label);
+  };
+  assert.ok(labels(full).includes('Download the log'), 'a whole log is not marked');
+  assert.ok(!labels(full).some((l) => l.includes('(short)')), 'nothing is marked short');
+  assert.ok(labels(short).includes('Download the log (short)'), 'a short log is marked');
+  assert.ok(labels(short).includes('Watch the replay (short)'), 'the replay is marked too');
+  const guest = endSheetModel(base, { title: 't', inRoom: true, isHost: false, seat: 1, replayDegraded: true });
+  assert.ok(!labels(guest).some((l) => l.includes('Download')), 'a guest is still offered no download at all');
 });

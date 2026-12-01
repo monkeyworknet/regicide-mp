@@ -415,6 +415,14 @@ func TestJoinReplacesBotMidGame(t *testing.T) {
 	if !host.store.sweepBotFill(mustSession(t, host)) {
 		t.Fatal("sweep found nothing to fill")
 	}
+	sess := mustSession(t, host)
+	sess.mu.Lock()
+	for i := range sess.Room.Seats {
+		if sess.Room.Seats[i].Seat == 1 {
+			sess.Room.Seats[i].Kicked = true // the host had removed this player; the chair is still takeable
+		}
+	}
+	sess.mu.Unlock()
 
 	newcomer := &roomClient{t: t, srv: host.srv, store: host.store, code: host.code}
 	resp, out := newcomer.do(http.MethodPost, "/api/rooms/"+host.code+"/join", nil, false)
@@ -435,6 +443,10 @@ func TestJoinReplacesBotMidGame(t *testing.T) {
 	}
 	if seats[1]["bot"] == true {
 		t.Errorf("seat 1 = %v, want the human to hold it", seats[1])
+	}
+	// A mid-game takeover clears Kicked too: the seat is the newcomer's, not a kicked player's.
+	if seats[1]["kicked"] == true {
+		t.Errorf("seat 1 still carries the kick: %v", seats[1])
 	}
 	if resp, _ := guest.do(http.MethodGet, "/api/rooms/"+guest.code, nil, true); resp.StatusCode != http.StatusUnauthorized {
 		t.Errorf("the replaced device still reads the room: %d", resp.StatusCode)

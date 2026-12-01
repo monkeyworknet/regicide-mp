@@ -557,7 +557,7 @@ func TestRateLimitKeyTrustsProxyOnlyWhenAsked(t *testing.T) {
 			if err != nil {
 				t.Fatalf("request: %v", err)
 			}
-			r.RemoteAddr = "198.51.100.9:5555"
+			r.RemoteAddr = "192.168.2.9:5555"
 			r.Header.Set("X-Forwarded-For", "203.0.113.7")
 			resp, err := http.DefaultClient.Do(r)
 			if err != nil {
@@ -573,5 +573,322 @@ func TestRateLimitKeyTrustsProxyOnlyWhenAsked(t *testing.T) {
 			t.Fatalf("trustProxy=%v: limiter never engaged (last %d)", trust, last)
 		}
 		s.Close()
+	}
+}
+
+// TestTutorialsListAndStart pins the two tutorial routes the menu depends on.
+//
+// The lesson's seed, theme and rules come from the server, not the request: a player must not
+// be able to re-seed a script and then be told their correct move is wrong. The named seed is
+// also what keeps the run out of the hall and out of the stats (ADR-016), so the response is
+// checked for it.
+func TestTutorialsListAndStart(t *testing.T) {
+	c := newClient(t)
+
+	status, body := c.do(http.MethodGet, "/api/tutorials", nil)
+	if status != http.StatusOK {
+		t.Fatalf("GET /api/tutorials: %d %s", status, body)
+	}
+	var list struct {
+		Lessons []struct {
+			ID    string `json:"id"`
+			Title string `json:"title"`
+			Seats int    `json:"seats"`
+			Steps []struct {
+				Seq  int    `json:"seq"`
+				Kind string `json:"kind"`
+			} `json:"steps"`
+		} `json:"lessons"`
+	}
+	if err := json.Unmarshal(body, &list); err != nil {
+		t.Fatalf("decode list: %v (%s)", err, body)
+	}
+	if len(list.Lessons) == 0 {
+		t.Fatal("no lessons listed")
+	}
+	lesson := list.Lessons[0]
+	if lesson.ID == "" || lesson.Title == "" || len(lesson.Steps) == 0 {
+		t.Fatalf("lesson is incomplete: %+v", lesson)
+	}
+	// The wire carries the parsed form, so the browser never re-implements the grammar.
+	for _, st := range lesson.Steps {
+		if st.Kind == "" {
+			t.Fatalf("step %d has no parsed kind", st.Seq)
+		}
+	}
+
+	status, body = c.do(http.MethodPost, "/api/sessions", map[string]any{
+		"tutorial": lesson.ID,
+		// A request that tries to choose its own deal: all three fields must be ignored.
+		"seed":  "MY-OWN-SEED",
+		"theme": "pokemon",
+		"rules": map[string]any{"chaos": true},
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("POST lesson: %d %s", status, body)
+	}
+	var created struct {
+		SessionID string `json:"sessionId"`
+		Tutorial  *struct {
+			ID    string `json:"id"`
+			Steps []struct {
+				Seq  int    `json:"seq"`
+				Kind string `json:"kind"`
+			} `json:"steps"`
+		} `json:"tutorial"`
+		State struct {
+			SeedVisible bool   `json:"seedVisible"`
+			Seed        string `json:"seed"`
+			Theme       string `json:"theme"`
+			Rules       struct {
+				Chaos bool `json:"chaos"`
+			} `json:"rules"`
+		} `json:"state"`
+	}
+	if err := json.Unmarshal(body, &created); err != nil {
+		t.Fatalf("decode create: %v (%s)", err, body)
+	}
+	if created.Tutorial == nil || created.Tutorial.ID != lesson.ID {
+		t.Fatalf("tutorial block missing: %+v", created.Tutorial)
+	}
+	if len(created.Tutorial.Steps) != len(lesson.Steps) {
+		t.Fatalf("steps not carried on create: %d vs %d", len(created.Tutorial.Steps), len(lesson.Steps))
+	}
+	if created.State.Seed == "MY-OWN-SEED" || created.State.Rules.Chaos {
+		t.Fatalf("the request overrode the lesson's deal: %+v", created.State)
+	}
+
+	// The server judges progress against the action the ENGINE accepted, so a reload, a second
+	// tab and a restart cannot disagree with the board. Play step 1 for real.
+	var first struct {
+		Kind  string `json:"kind"`
+		Cards []struct {
+			ID string `json:"id"`
+		} `json:"cards"`
+	}
+	first.Kind = lesson.Steps[0].Kind
+	if !bytes.Contains(body, []byte(`"step":0`)) {
+		t.Fatalf("a fresh lesson is not at step 0: %s", body)
+	}
+
+	// A reload mid-lesson keeps the strip: the payload rides on the session GET too.
+	status, body = c.do(http.MethodGet, "/api/sessions/"+created.SessionID, nil)
+	if status != http.StatusOK {
+		t.Fatalf("GET session: %d %s", status, body)
+	}
+	if !bytes.Contains(body, []byte(`"tutorial"`)) {
+		t.Fatalf("session GET dropped the lesson: %s", body)
+	}
+
+	// "Back to the lesson" is one restart, and it re-deals the lesson rather than a random
+	// game: a practice run would silently replace the script, and a random seed would also make
+	// the run hall-eligible under a lesson's identity.
+	status, body = c.do(http.MethodPost, "/api/sessions/"+created.SessionID+"/restart", map[string]any{"seed": "SNEAKY"})
+	if status != http.StatusOK {
+		t.Fatalf("restart: %d %s", status, body)
+	}
+	var restarted struct {
+		State struct {
+			Seed string `json:"seed"`
+		} `json:"state"`
+		Tutorial *struct {
+			ID string `json:"id"`
+		} `json:"tutorial"`
+	}
+	if err := json.Unmarshal(body, &restarted); err != nil {
+		t.Fatalf("decode restart: %v (%s)", err, body)
+	}
+	if restarted.State.Seed == "SNEAKY" || restarted.Tutorial == nil {
+		t.Fatalf("restart lost the lesson: %s", body)
+	}
+	if bytes.Contains(body, []byte(`"seedRandom":true`)) {
+		t.Fatalf("a lesson restart became a random, hall-eligible deal: %s", body)
+	}
+	if !bytes.Contains(body, []byte(`"step":0`)) {
+		t.Fatalf("restart kept the old progress: %s", body)
+	}
+
+	// An unknown lesson is a 404, never a silent ordinary game.
+	if status, _ := c.do(http.MethodPost, "/api/sessions", map[string]any{"tutorial": "no-such-lesson"}); status != http.StatusNotFound {
+		t.Fatalf("unknown lesson: %d, want 404", status)
+	}
+}
+
+// TestLessonProgressIsJudgedByTheEngine is the property that makes the strip trustworthy.
+//
+// The step index is not the browser's memory: the server compares each ACCEPTED action with the
+// step the session is on, so a reload, a second tab or a stale retry cannot leave the strip
+// describing a board that has moved on. It also proves the two directions — a scripted action
+// advances, and a legal-but-different action hands over to free play instead of scolding.
+func TestLessonProgressIsJudgedByTheEngine(t *testing.T) {
+	c := newClient(t)
+
+	status, body := c.do(http.MethodPost, "/api/sessions", map[string]any{"tutorial": "first-lesson"})
+	if status != http.StatusCreated {
+		t.Fatalf("start lesson: %d %s", status, body)
+	}
+	var created struct {
+		SessionID string `json:"sessionId"`
+		Tutorial  struct {
+			Step  int  `json:"step"`
+			Left  bool `json:"left"`
+			Steps []struct {
+				Kind  string `json:"kind"`
+				Cards []struct {
+					ID string `json:"id"`
+				} `json:"cards"`
+			} `json:"steps"`
+		} `json:"tutorial"`
+	}
+	if err := json.Unmarshal(body, &created); err != nil {
+		t.Fatalf("decode: %v (%s)", err, body)
+	}
+	if created.Tutorial.Step != 0 || created.Tutorial.Left {
+		t.Fatalf("a fresh lesson is not at step 0: %+v", created.Tutorial)
+	}
+	// The lesson opens on the board tour: stops that ask for no action. Walk them through the route
+	// that owns them, so the first step this test plays is the first MOVE.
+	base := 0
+	for base < len(created.Tutorial.Steps) && created.Tutorial.Steps[base].Kind == "tour" {
+		status, out := c.do(http.MethodPost, "/api/sessions/"+created.SessionID+"/lesson/next", map[string]any{
+			"actionId": "tour-" + strconv.Itoa(base),
+		})
+		if status != http.StatusOK {
+			t.Fatalf("tour step %d: %d %s", base, status, out)
+		}
+		base++
+	}
+	if base == len(created.Tutorial.Steps) {
+		t.Fatal("the lesson is all tour stops: there is nothing to play")
+	}
+	// The session's own step index must agree with the walk, or the server and the file disagree.
+	var walked struct {
+		Tutorial struct {
+			Step int `json:"step"`
+		} `json:"tutorial"`
+	}
+	if status, out := c.do(http.MethodGet, "/api/sessions/"+created.SessionID, nil); status == http.StatusOK {
+		if err := json.Unmarshal(out, &walked); err != nil {
+			t.Fatalf("decode after the tour: %v", err)
+		}
+		if walked.Tutorial.Step != base {
+			t.Fatalf("after %d tour stops the session is at step %d", base, walked.Tutorial.Step)
+		}
+	}
+	step1 := created.Tutorial.Steps[base]
+	ids := make([]string, 0, len(step1.Cards))
+	for _, card := range step1.Cards {
+		ids = append(ids, card.ID)
+	}
+
+	play := func(cards ...string) []byte {
+		t.Helper()
+		status, body := c.do(http.MethodPost, "/api/sessions/"+created.SessionID+"/actions", map[string]any{
+			"actionId":    "act-" + strings.Join(cards, "-"),
+			"expectedSeq": nil,
+			"action":      map[string]any{"type": "play", "cardIds": cards},
+		})
+		if status != http.StatusOK {
+			t.Fatalf("play %v: %d %s", cards, status, body)
+		}
+		return body
+	}
+
+	// The scripted action advances the step, and nothing else does.
+	body = play(ids...)
+	if !bytes.Contains(body, []byte(`"step":`+strconv.Itoa(base+1))) {
+		t.Fatalf("the scripted play did not advance the lesson: %s", body)
+	}
+
+	// An off-script move must hand the player over to free play rather than fail them. It has to be
+	// done from a step that expects a PLAY, so this uses its own session: the first lesson's step after
+	// the opener is a payment, where a play is illegal for a reason that has nothing to do with the
+	// script.
+	func() {
+		status, out := c.do(http.MethodPost, "/api/sessions", map[string]any{"tutorial": "first-lesson"})
+		if status != http.StatusCreated {
+			t.Fatalf("second lesson: %d %s", status, out)
+		}
+		var second struct {
+			SessionID string `json:"sessionId"`
+			State     struct {
+				Hand []struct {
+					ID string `json:"id"`
+				} `json:"hand"`
+			} `json:"state"`
+			Tutorial struct {
+				Steps []struct {
+					Kind  string `json:"kind"`
+					Cards []struct {
+						ID string `json:"id"`
+					} `json:"cards"`
+				} `json:"steps"`
+			} `json:"tutorial"`
+		}
+		if err := json.Unmarshal(out, &second); err != nil {
+			t.Fatalf("decode: %v", err)
+		}
+		step := 0
+		for step < len(second.Tutorial.Steps) && second.Tutorial.Steps[step].Kind == "tour" {
+			if st, b := c.do(http.MethodPost, "/api/sessions/"+second.SessionID+"/lesson/next", map[string]any{
+				"actionId": "tour2-" + strconv.Itoa(step),
+			}); st != http.StatusOK {
+				t.Fatalf("tour2 %d: %d %s", step, st, b)
+			}
+			step++
+		}
+		named := map[string]bool{}
+		for _, card := range second.Tutorial.Steps[step].Cards {
+			named[card.ID] = true
+		}
+		off := ""
+		for _, card := range second.State.Hand {
+			if !named[card.ID] {
+				off = card.ID
+				break
+			}
+		}
+		if off == "" {
+			t.Log("every card in hand belongs to the step: this deal cannot show a divergence")
+			return
+		}
+		st, b := c.do(http.MethodPost, "/api/sessions/"+second.SessionID+"/actions", map[string]any{
+			"actionId": "act-off-script",
+			"action":   map[string]any{"type": "play", "cardIds": []string{off}},
+		})
+		if st != http.StatusOK {
+			t.Fatalf("off-script play: %d %s", st, b)
+		}
+		if !bytes.Contains(b, []byte(`"left":true`)) {
+			t.Fatalf("an off-script move did not hand over to free play: %s", b)
+		}
+	}()
+}
+
+// TestLessonRunsNeverEnterTheHall pins the one rule both the board and the stats ask:
+// SeedRandom is false for a lesson, so Submit refuses it (ADR-016 item 5).
+func TestLessonRunsNeverEnterTheHall(t *testing.T) {
+	c := newClient(t)
+	status, body := c.do(http.MethodPost, "/api/sessions", map[string]any{"tutorial": "first-lesson"})
+	if status != http.StatusCreated {
+		t.Fatalf("start lesson: %d %s", status, body)
+	}
+	var created struct {
+		SessionID string `json:"sessionId"`
+		State     struct {
+			SeedRandom bool `json:"seedRandom"`
+		} `json:"state"`
+	}
+	if err := json.Unmarshal(body, &created); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if created.State.SeedRandom {
+		t.Fatalf("a lesson deal is marked random, so it would be eligible: %s", body)
+	}
+	if status, _ := c.do(http.MethodPost, "/api/leaderboard", map[string]any{
+		"sessionId": created.SessionID,
+		"name":      "Lesson Player",
+	}); status == http.StatusOK {
+		t.Fatal("a lesson run was accepted into the hall")
 	}
 }

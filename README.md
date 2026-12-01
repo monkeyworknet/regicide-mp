@@ -63,7 +63,7 @@ Co-op needs no flag: host a room from the menu and share the five-character code
 - **Mobile + desktop**: one layout from phone portrait to wide desktop, 44 px touch targets,
   keyboard play, `prefers-reduced-motion` respected. On a phone a tap selects and the selected
   cards appear in a peek strip above the Play button; a long press opens any card full size.
-- **Sound**: 12 samples from the CrispCards free sampler plus 7 synthesised effects, mutable in
+- **Sound**: 20 samples from the CrispCards free sampler plus synthesised effects, mutable in
   Settings.
 
 ## Screens
@@ -160,7 +160,7 @@ fails the build. See `docs/CREDITS.md` for provenance and attribution.
 | File | Contents |
 |---|---|
 | `docs/DECISIONS.md` | Design decisions and rules rulings (ADR-001…, D-1…) |
-| `docs/MP-PLAN.md` | Co-op design: rooms, seats, transport, board, spectating |
+| `docs/history/0.8.0/MP-PLAN.md` | Co-op design: rooms, seats, transport, board, spectating |
 | `docs/REPLAY-FORMAT.md` | The game log format, verification, and the viewer contract |
 | `docs/rules-coverage.md` | Rulebook clause → rule ID → test ledger |
 | `docs/BOT.md` | Bot policies, measurements, and what shipped |

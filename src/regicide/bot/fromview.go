@@ -21,6 +21,7 @@ func FromView(st engine.ClientState) (Observation, bool) {
 		Attack:            st.EnemyAttack,
 		Damage:            st.Damage,
 		Shield:            st.EffectiveShield,
+		RawShield:         st.Shield,
 		Phase:             phaseOf(st.Phase),
 		Castle:            st.CastleCount,
 		CastleSuits:       st.CastleSuits,
@@ -33,6 +34,10 @@ func FromView(st engine.ClientState) (Observation, bool) {
 		Paid:              st.Step4Paid,
 		LeastCard:         len(st.Hand) <= 1,
 		ImmunityCancelled: st.ImmunityCancelled,
+		TurnNo:            st.TurnNo,
+		Rules:             st.Rules,
+		DiscardCards:      cardsFromViews(st.Discard),
+		AttackCards:       cardsFromViews(st.AttackArea),
 	}
 	if st.Phase == engine.Step4Pre.String() || st.Phase == engine.Step4Discard.String() {
 		obs.Required = st.Step4Required - st.Step4Paid
@@ -49,14 +54,20 @@ func FromView(st engine.ClientState) (Observation, bool) {
 		obs.Enemy = engine.Card{ID: st.Enemy.ID, Rank: engine.Rank(st.Enemy.Rank), Suit: suitOf(st.Enemy.Suit)}
 	}
 	obs.HandCounts = make([]int, len(st.Players))
+	obs.Yielded = make([]bool, len(st.Players))
 	for i, p := range st.Players {
 		obs.HandCounts[i] = p.HandCount
+		obs.Yielded[i] = p.Yielded
 	}
 	if len(st.Players) == 0 {
 		// A solo snapshot carries no seat rail; the bench's Observe still reports the
 		// one hand it has. Keep the two constructors identical for the policy.
 		obs.HandCounts = []int{len(st.Hand)}
+		obs.Yielded = []bool{false}
 	}
+	// The projection carries the history, and the determiniser needs it to know which
+	// royals left the castle by exact kill. Copied, for the same reason Observe copies.
+	obs.Log = append([]engine.Event(nil), st.Log...)
 	if st.PendingSeatChoice != nil {
 		obs.Choices = append([]int(nil), st.PendingSeatChoice.Next...)
 	}
@@ -67,6 +78,8 @@ func FromView(st engine.ClientState) (Observation, bool) {
 			obs.YieldLegal = true
 		case "flip_jester":
 			obs.FlipLegal = true
+		case "end_payment":
+			obs.EndPaymentLegal = true
 		}
 	}
 	return obs, true

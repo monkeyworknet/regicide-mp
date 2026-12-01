@@ -1,3 +1,5 @@
+import { t } from './i18n.js';
+
 // Pure formatting helpers. They live in their own module so the browser and the
 // node unit tests use exactly the same code (no build step, no DOM).
 
@@ -37,16 +39,18 @@ export const SUIT_POWERS = [['spades', 'shield'], ['hearts', 'shuffle'], ['diamo
 
 // One short line per suit, printed on a phone face instead of the full sentence.
 // "9C / Clubs double damage" is readable at 58 px; the full text is one long-press
-// away, and the exact rule stays on the zoom sheet.
-export const SUIT_SHORT = {
-  spades: 'Spades shield',
-  hearts: 'Hearts shuffle',
-  diamonds: 'Diamonds draw',
-  clubs: 'Clubs double damage',
+// away, and the exact rule stays on the zoom sheet. The keys are looked up per card,
+// because a card face is drawn long after the locale was picked.
+const SUIT_SHORT_KEYS = {
+  spades: 'card.power_spades',
+  hearts: 'card.power_hearts',
+  diamonds: 'card.power_diamonds',
+  clubs: 'card.power_clubs',
 };
 
 export function suitShort(suit) {
-  return SUIT_SHORT[suit] || '';
+  const key = SUIT_SHORT_KEYS[suit];
+  return typeof key === 'string' ? t(key) : '';
 }
 
 // paySelection lets a player discard several cards at once in step 4. The engine
@@ -77,6 +81,34 @@ export function paySelectionAfter(left, values) {
 // an attack resolved do not, because they are consequences of the play rather than
 // separate actions. A table still reads them as that player's doing, so each line is
 // attributed to the seat that acted most recently in its turn.
+// statsRows shapes the account sheet's five rows (ADR-016). Medals are a solo figure and only on wins, so
+// every other row prints a dash: a zero would read as "you had none" instead of "not counted here".
+// The first column is a catalogue key, not the label, so the row is named when it is drawn.
+const STATS_ROWS = [
+  ['account.row_solo', 'solo'],
+  ['account.row_two_players', 'twoP'],
+  ['account.row_three_players', 'threeP'],
+  ['account.row_four_players', 'fourP'],
+  ['account.row_other', 'other'],
+];
+
+export function statsRows(stats) {
+  return STATS_ROWS.map(([labelKey, key]) => {
+    const r = (stats && stats[key]) || {};
+    const dash = (v) => (v === '-' ? '-' : String(v ?? 0));
+    return {
+      label: t(labelKey),
+      key,
+      games: Number(r.games || 0),
+      wins: Number(r.wins || 0),
+      losses: Number(r.losses || 0),
+      gold: dash(r.gold),
+      silver: dash(r.silver),
+      bronze: dash(r.bronze),
+    };
+  });
+}
+
 export function attributeSeats(log) {
   const out = [];
   let actor = null;
@@ -132,27 +164,27 @@ export function bubbleFor(log, actors, i) {
       j -= 1;
     }
     if (cards.length === 0) return null;
-    return { seat, text: 'Defended with', cards, detail: '' };
+    return { seat, text: t('board.bubble_defended'), cards, detail: '' };
   }
   if (ev.type === 'play') {
     const cards = ev.cards || [];
     if (cards.length === 0) return null;
     // A Jester deals no damage: it cancels immunity and hands the turn on.
     if (ev.note && ev.note.includes('jester')) {
-      return { seat, text: 'Cancelled immunity', cards, detail: 'jester' };
+      return { seat, text: t('board.bubble_cancelled'), cards, detail: 'jester' };
     }
     return {
       seat,
-      text: 'Attacked with',
+      text: t('board.bubble_attacked'),
       cards,
       // One card prints its own value; a combo needs the total it added up to.
       detail: cards.length > 1 && ev.amount ? String(ev.amount) : '',
     };
   }
-  if (ev.type === 'yield') return { seat, text: 'Yielded', cards: [], detail: '' };
-  if (ev.type === 'jester_flip') return { seat, text: 'Used a Jester', cards: [], detail: '' };
+  if (ev.type === 'yield') return { seat, text: t('board.bubble_yielded'), cards: [], detail: '' };
+  if (ev.type === 'jester_flip') return { seat, text: t('board.bubble_jester'), cards: [], detail: '' };
   if (ev.type === 'choose_next_seat') {
-    return { seat, text: 'Chose who goes next', cards: [], detail: '' };
+    return { seat, text: t('board.bubble_chose_next'), cards: [], detail: '' };
   }
   return null;
 }
@@ -168,6 +200,42 @@ export function seatBubbles(log) {
     out.set(bubble.seat, { ...bubble, key: bubbleKey(log[i]) });
   }
   return out;
+}
+
+// REVEAL_TIMING is the whole of a reveal's choreography, in one place. The server mirrors
+// these numbers (server/room_reveal.go) because it paces the bots, and the two sides are
+// held together by a shared fixture, not by a comment: src/test/data/reveal-budget.json is
+// read by TestRevealBudget and by the node test below. D-98: a play panel is shorter, a
+// multi-card play staggers one face at a time, and the panel where a royal is defeated
+// exactly holds 300 ms longer — the beat the lesson is about (docs/DECISIONS.md ADR-017).
+export const REVEAL_TIMING = Object.freeze({
+  hold: 1100,      // a play or payment panel, before the cards leave
+  stagger: 80,     // extra faces in a multi-card play, one flip each
+  fly: 420,        // the cards travelling to their pile
+  tail: 40,        // teardown after the fly
+  royalHold: 1000, // a defeat or an arrival: news, held in place
+  royalFade: 260,  // its fade-out
+  exactHold: 300,  // added to the panel where a royal falls exactly
+  stillHold: 1000, // reduced motion: a flat hold, no stagger, a fade
+});
+
+// revealTiming answers how long this panel holds, how far apart its faces stagger, and
+// how long it takes to clear. `mode` says which exit the panel uses: a play flies its
+// cards to the pile, a royal panel fades where it is.
+export function revealTiming(item, { still = false } = {}) {
+  const timing = REVEAL_TIMING;
+  const royal = Boolean(item && item.royal);
+  const faces = Array.isArray(item && item.cards) ? item.cards.length : 0;
+  if (still) {
+    return { mode: 'fade', hold: timing.stillHold, stagger: 0, fly: 0, fade: timing.royalFade, total: timing.stillHold + timing.royalFade };
+  }
+  if (royal) {
+    const hold = timing.royalHold + (item.exact ? timing.exactHold : 0);
+    return { mode: 'fade', hold, stagger: 0, fly: 0, fade: timing.royalFade, total: hold + timing.royalFade };
+  }
+  const stagger = faces > 1 ? timing.stagger : 0;
+  const spread = Math.max(0, faces - 1) * stagger;
+  return { mode: 'fly', hold: timing.hold, stagger, fly: timing.fly, fade: 0, total: timing.hold + spread + timing.fly + timing.tail };
 }
 
 // revealsFor turns the events of one action into the table reveals, in the order the
@@ -208,7 +276,10 @@ export function revealsFor(log, actors) {
       continue;
     }
     if (ev.type === 'defeat' && Array.isArray(ev.cards) && ev.cards.length > 0) {
-      out.push({ kind: 'defeat', seat: null, cards: [ev.cards[0]], royal: true });
+      // The engine says "exact" on the defeat event itself (transition.go). That flag is
+      // what gives the killing blow its longer hold; dropping it here was why the beat
+      // could not be built without touching the engine.
+      out.push({ kind: 'defeat', seat: null, cards: [ev.cards[0]], royal: true, exact: /(^|\s)exact(\s|$)/.test(String(ev.note || '')) });
       continue;
     }
     if (ev.type === 'enemy_reveal' && Array.isArray(ev.cards) && ev.cards.length > 0) {
@@ -231,6 +302,36 @@ export function royalName(id) {
   return rank && suit ? `${rank} of ${suit}` : text;
 }
 
+// ROYAL_HEALTH is what a royal takes before it falls, from the engine's own table
+// (engine/card.go EnemyStats): a Jack is 20, a Queen 30, a King 40.
+const ROYAL_HEALTH = { J: 20, Q: 30, K: 40 };
+
+// royalHealth is a royal's starting health, or 0 for a card that is not one: a card the
+// engine never fights can never be read as "left at 0".
+export function royalHealth(id) {
+  return ROYAL_HEALTH[String(id || '').charAt(0).toUpperCase()] || 0;
+}
+
+// royalImmunityMark is the royal's own "my power is disabled" signal (B11).
+//
+// The mark means one thing everywhere on the board: THIS POWER IS DISABLED. While a royal's
+// immunity holds, the disabled powers are the player's matching suit, and the hand cards carry
+// the mark; the royal's own power is working, so it wears nothing. When a Jester breaks the
+// immunity the hand marks come off (blockedSuit goes null) and the royal's power becomes the
+// disabled one, so the mark moves onto the royal. Operator correction, 2026-12-01: the first
+// build had this backwards, marking the royal while the immunity was working.
+export function royalImmunityMark(state) {
+  const enemy = state && state.enemy;
+  const suit = enemy && enemy.suit && enemy.suit !== 'none' ? enemy.suit : null;
+  if (!suit) return { present: false, broken: false, title: '' };
+  if (!state.immunityCancelled) return { present: false, broken: false, title: '' };
+  return {
+    present: true,
+    broken: true,
+    title: t('board.immunity_disabled', { suit }),
+  };
+}
+
 // bubbleKey identifies an event well enough to know the bubble is the same one after a
 // poll re-render, so its lifetime is not restarted every 1.5 seconds.
 export function bubbleKey(ev) {
@@ -248,9 +349,89 @@ function historyCard(id) {
 }
 
 // historySeat names a seat from the public player list; a missing row still reads.
-function historySeat(state, seat) {
+export function historySeat(state, seat) {
   const row = ((state && state.players) || []).find((p) => p.seat === seat);
-  return (row && row.name) || `seat ${seat + 1}`;
+  return (row && row.name) || t('replay.seat_name', { seat: seat + 1 });
+}
+
+// ACTION_START names the events that begin one of a player's own actions in the log: a
+// play, a payment (one suffer event per card, so a run of them is one batch), a yield, a
+// Jester flip, and the Jester's seat choice. Everything else an action produces — its
+// draws, its shield, its damage, the royal falling — belongs to the action before it.
+const ACTION_START = new Set(['play', 'suffer', 'yield', 'jester_flip', 'choose_next_seat']);
+
+// handOffNotes annotates a log with the cooperative moment A7 is about: a play that left
+// the royal alive and the very next action finishing it. "The very next action" is the
+// strict definition — a payment, a yield or a seat choice in between is not a hand-off,
+// and neither is the same seat finishing its own blow. The loose reading (any later
+// action) describes ordinary play: cmd/legible measures 18.5 of those a game against
+// 1.92 at this definition, so the moment is worth a line and the noise is not.
+//
+// The royal's health comes from its reveal and the damage from each `damage` event, never
+// from a play's own `amount`: clubs double the damage (2C is 2 attack and 4 damage), so a
+// play's amount overstates the health left on the royal.
+//
+// The seat names and the bot flags come from the room snapshot the caller passes, because
+// "the bot declined the kill" is what the line is for. The result is a Map keyed by the
+// play event it explains: the drawer renders the log minus some events, and an index into
+// the log would not survive that.
+export function handOffNotes(log, room) {
+  const notes = new Map();
+  if (!Array.isArray(log) || log.length === 0) return notes;
+  const seats = (room && room.seats) || [];
+  const who = (seat) => {
+    const row = seats.find((x) => x && x.seat === seat);
+    return { name: (row && row.name) || t('replay.seat_name', { seat: seat + 1 }), bot: Boolean(row && row.bot) };
+  };
+
+  // Pass 1: group the events into actions, carrying the royal's running health.
+  const actions = [];
+  let current = null;
+  let royal = '';
+  let health = 0;
+  let dealt = 0;
+  for (let i = 0; i < log.length; i += 1) {
+    const ev = log[i];
+    if (!ev) continue;
+    const continues = current && (!ACTION_START.has(ev.type) ||
+      (ev.type === 'suffer' && current.type === 'suffer' && current.seat === ev.seat));
+    if (!continues) {
+      // `event` is the action's first event: for a play that is the play itself, which is
+      // what a note is keyed on.
+      current = { type: ev.type, seat: typeof ev.seat === 'number' ? ev.seat : null, event: ev, royal: '', left: 0, defeated: '' };
+      actions.push(current);
+    }
+    if (ev.type === 'enemy_reveal' && Array.isArray(ev.cards) && ev.cards.length > 0) {
+      royal = ev.cards[0];
+      health = royalHealth(royal);
+      dealt = 0;
+    }
+    if (ev.type === 'damage') dealt += Number(ev.amount) || 0;
+    if (ev.type === 'defeat' && Array.isArray(ev.cards) && ev.cards.length > 0) current.defeated = ev.cards[0];
+    current.royal = royal;
+    current.left = health - dealt;
+  }
+
+  // Pass 2: a play that left the royal alive, finished by the action right after it.
+  for (let i = 0; i + 1 < actions.length; i += 1) {
+    const a = actions[i];
+    if (a.type !== 'play' || a.defeated || !a.royal || a.left <= 0) continue;
+    const next = actions[i + 1];
+    if (next.defeated !== a.royal || next.seat === a.seat) continue;
+    const killer = who(next.seat);
+    // The bot tag rides on the killer's name rather than being appended to the line: it
+    // is a fact about the person, and a translator keeps it beside the name.
+    const killerName = killer.bot ? t('history.hand_off_bot', { name: killer.name }) : killer.name;
+    notes.set(a.event, {
+      royal: a.royal,
+      left: a.left,
+      note: `total ${a.left}`,
+      killer: next.seat,
+      bot: killer.bot,
+      text: t('history.hand_off', { royal: royalName(a.royal), left: a.left, killer: killerName }),
+    });
+  }
+  return notes;
 }
 
 // historyEntry is the history line for one log event: what happened, and the impact a
@@ -260,17 +441,17 @@ export function historyEntry(ev, s) {
   const cards = (ev.cards || []).map(historyCard).join(' ');
   switch (ev.type) {
     case 'setup':
-      return { text: 'Game set up', impact: ev.note || '' };
+      return { text: t('history.setup'), impact: ev.note || '' };
     case 'enemy_reveal':
-      return { text: 'Enemy appears: {cards}', cards: ev.cards, impact: '' };
+      return { text: t('history.enemy_reveal'), cards: ev.cards, impact: '' };
     case 'play': {
       // A Jester is played alone and has no attack; the log used to print
       // "undefined attack" when the event carried no amount (campaign A3).
       const jester = Array.isArray(ev.cards) && ev.cards.some((id) => /^j[12]$/i.test(String(id)));
       return {
-        text: 'Played {cards}',
+        text: t('history.play'),
         cards: ev.cards,
-        impact: ev.note ? ev.note : jester ? 'jester' : `${Number(ev.amount) || 0} attack`,
+        impact: ev.note ? ev.note : jester ? t('history.play_jester') : t('history.play_attack', { amount: Number(ev.amount) || 0 }),
       };
     }
     case 'hearts': {
@@ -280,55 +461,78 @@ export function historyEntry(ev, s) {
       const back = ev.amount || 0;
       const fewer = asked > back;
       return {
-        text: cards ? `Hearts power (${cards})` : 'Hearts power',
-        impact: `${back} card${back === 1 ? '' : 's'} returned under the tavern` +
-          (fewer ? ` (${asked} asked — the discard pile was short)` : ''),
+        text: cards ? t('history.hearts_with', { cards }) : t('history.hearts'),
+        impact: t('history.hearts_impact', { back, s: back === 1 ? '' : 's' }) +
+          (fewer ? t('history.hearts_short', { asked }) : ''),
       };
     }
     case 'draw': {
       const who = (s.numPlayers || 1) > 1 && typeof ev.seat === 'number' ? historySeat(s, ev.seat) : '';
       return who
-        ? { text: `${who} drew ${ev.amount} card${ev.amount === 1 ? '' : 's'}`, impact: '' }
-        : { text: 'Drew to hand', impact: `${ev.amount} card${ev.amount === 1 ? '' : 's'}` };
+        ? { text: t('history.draw_who', { who, amount: ev.amount, s: ev.amount === 1 ? '' : 's' }), impact: '' }
+        : { text: t('history.draw_self'), impact: t('history.draw_impact', { amount: ev.amount, s: ev.amount === 1 ? '' : 's' }) };
     }
     case 'shield':
-      return { text: 'Spades absorbed the attack', impact: `shield ${ev.amount}` };
+      return { text: t('history.shield'), impact: t('history.shield_impact', { amount: ev.amount }) };
     case 'damage':
-      return { text: 'Damage dealt', impact: `${ev.amount}${ev.note ? ` (${ev.note})` : ''}` };
+      return { text: t('history.damage'), impact: `${ev.amount}${ev.note ? ` (${ev.note})` : ''}` };
     case 'defeat': {
-      const base = ev.note === 'exact' ? 'exact kill — the card goes on top of the tavern' : 'the card goes to the discard pile';
+      const base = ev.note === 'exact' ? t('history.defeat_exact') : t('history.defeat_normal');
       // The rulebook is explicit: the killer skips step 4 and faces the next royal.
       // Say so, because a repeated turn reads as a bug when it is not explained.
       const next = s.rules && s.rules.passOnDefeat
-        ? ' · the turn passes to the next seat'
-        : ' · the same player faces the next royal';
-      return { text: 'Defeated {cards}', cards: ev.cards, impact: base + next };
+        ? t('history.defeat_pass')
+        : t('history.defeat_same');
+      return { text: t('history.defeat'), cards: ev.cards, impact: base + next };
     }
     case 'recruit':
-      return { text: '{cards} joins your deck', cards: ev.cards, impact: 'add it to your hand' };
+      return { text: t('history.recruit'), cards: ev.cards, impact: t('history.recruit_impact') };
     case 'suffer':
-      return { text: 'Forfeited {cards}', cards: ev.cards, impact: `${ev.amount ? `${ev.amount} value — ` : ''}${ev.note || ''}` };
+      return { text: t('history.suffer'), cards: ev.cards, impact: `${ev.amount ? t('history.suffer_value', { amount: ev.amount }) : ''}${ev.note || ''}` };
     case 'enemy_attack':
-      if (ev.note === 'defended') return { text: 'Attack survived', impact: `paid ${ev.amount}` };
-      if (ev.amount) return { text: 'Attack survived', impact: `paid ${ev.amount}` };
-      return { text: 'Attack resolved', impact: 'no damage — nothing to pay' };
+      if (ev.note === 'defended') return { text: t('history.attack_survived'), impact: t('history.paid', { amount: ev.amount }) };
+      if (ev.amount) return { text: t('history.attack_survived'), impact: t('history.paid', { amount: ev.amount }) };
+      return { text: t('history.attack_resolved'), impact: t('history.no_damage') };
     case 'jester_flip':
-      return { text: 'Jester flipped', impact: `hand refilled (${ev.amount} cards)` };
+      return { text: t('history.jester_flip'), impact: t('history.jester_flip_impact', { amount: ev.amount }) };
     case 'yield':
-      return { text: 'Yielded the turn', impact: '' };
+      return { text: t('history.yield'), impact: '' };
     case 'choose_next_seat':
       // The Jester's whole point is who goes next; "seat chosen" told the reader
       // nothing (playtest 4, note 7).
-      return { text: `Chose ${historySeat(s, ev.amount)} to go next`, impact: '' };
+      return { text: t('history.choose_next', { seat: historySeat(s, ev.amount) }), impact: '' };
     case 'win':
-      return { text: 'Victory', impact: s.tier ? `${s.tier} tier` : '' };
+      return { text: t('history.win'), impact: s.tier ? t('history.win_impact', { tier: s.tier }) : '' };
     case 'lose':
-      return { text: 'Defeat', impact: s.lostReason === 'cannot_defend' ? 'the attack could not be paid' : 'no cards and no Jesters' };
+      return { text: t('history.lose'), impact: s.lostReason === 'cannot_defend' ? t('history.lose_cannot') : t('history.lose_no_cards') };
     case 'tier':
-      return { text: 'Ranked', impact: ev.note || '' };
+      return { text: t('history.tier'), impact: ev.note || '' };
     default:
       return ev.note ? { text: ev.type.replace(/_/g, ' '), impact: ev.note } : null;
   }
+}
+
+// historyRowParts splits a history line into the runs the drawer appends, in order:
+// {text} for words and {cards} for the chips that fill the placeholder. The words in
+// front of a placeholder are their own run, so the drawer draws them before the cards;
+// drawing a row may only add to it, never replace it (T1.6: the cards were drawn with
+// replaceChildren and a play row read "10♥ 10 attack" with no "Played"). A second
+// placeholder keeps its words but does not append the chips again.
+export function historyRowParts(entry) {
+  const text = String((entry && entry.text) || '');
+  if (!entry || !Array.isArray(entry.cards) || entry.cards.length === 0) {
+    return text ? [{ text }] : [];
+  }
+  const parts = [];
+  let placed = false;
+  text.split('{cards}').forEach((part, i) => {
+    if (i > 0 && !placed) {
+      parts.push({ cards: entry.cards });
+      placed = true;
+    }
+    if (part) parts.push({ text: part });
+  });
+  return parts;
 }
 
 // matchAwards is the multiplayer result board: who did the most of each thing the
@@ -363,9 +567,13 @@ export function matchAwards(log, seats) {
     return { key, label, amount, seats: winners };
   };
   return [
-    award('damage', 'Most Damage', damage),
-    award('drawn', 'Most Drawn', drawn),
-    award('slain', 'Most Slain Royals', slain),
-    award('jesters', 'Most Jesters', jesters),
+    award('damage', t('end.award_damage'), damage),
+    award('drawn', t('end.award_drawn'), drawn),
+    award('slain', t('end.award_slain'), slain),
+    award('jesters', t('end.award_jesters'), jesters),
   ];
+}
+
+export function yieldIsForced(legal) {
+  return Array.isArray(legal) && legal.length > 0 && legal.every((a) => a && a.type === "yield");
 }

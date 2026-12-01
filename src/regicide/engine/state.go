@@ -65,8 +65,11 @@ type RuleOptions struct {
 	SoloJester bool `json:"soloJester"`
 	// ExactDamage returns an exactly-killed enemy to the top of the tavern deck.
 	ExactDamage bool `json:"exactDamage"`
-	// AllowSoloYield permits yielding in single-player games.
-	AllowSoloYield bool `json:"allowSoloYield"`
+	// LegacySoloYield is a read-and-discarded decode alias for the removed
+	// allowSoloYield rule option. Old session/room/replay JSON that still
+	// carries "allowSoloYield": true decodes into this field and is ignored;
+	// solo yield no longer exists (see D-94).
+	LegacySoloYield bool `json:"allowSoloYield,omitempty"`
 	// AllowOverpayDiscard lets the player keep discarding past the threshold in
 	// step 4, ending payment with an explicit EndPayment action.
 	AllowOverpayDiscard bool `json:"allowOverpayDiscard"`
@@ -228,11 +231,22 @@ type Game struct {
 const Version = 2
 
 // SetupOptions configures NewGame.
+// Opening is an authored initial board applied after the seeded deal.
+type Opening struct {
+	Enemy       CardID
+	Castle      []CardID
+	Hand        []CardID
+	Tavern      []CardID
+	Discard     []CardID
+	JestersLeft int
+}
+
 type SetupOptions struct {
 	Seed       string
 	SeedRandom bool
 	Theme      string
 	Rules      RuleOptions
+	Opening    *Opening
 	// Jokers is the pair of Jester faces the table shows, in tray order. It is
 	// art, not rules: the engine carries it so every seat and the replay read one
 	// answer. The deal picks it (server/dealJokers), never the rules engine.
@@ -285,3 +299,6 @@ func illegal(format string, args ...any) error {
 	}
 	return errors.Join(ErrIllegal, fmt.Errorf(format, args...))
 }
+
+// State is the engine game state; alias kept for tutorial callers.
+type State = Game

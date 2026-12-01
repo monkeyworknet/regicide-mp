@@ -224,6 +224,101 @@ func TestCoopYieldRingIsExact(t *testing.T) {
 	}
 }
 
+// TestSoloYieldNotOffered: solo has no yield action at all (D-94). This is the replacement for the
+// old setting's test, and it is deliberately absolute: there is no hand for which solo offers a yield.
+func TestSoloYieldNotOffered(t *testing.T) {
+	g := scenario(t, func(g *Game) {
+		setEnemy(g, t, "JC")
+		g.Players[0].Hand = cards(t, "10C", "2S")
+	})
+	if g.yieldLegal() {
+		t.Fatal("solo must never offer yield")
+	}
+	if hasAction(LegalActions(&g), "yield") {
+		t.Fatal("Yield appeared in a solo legal list")
+	}
+	// And a hand-crafted API call is refused rather than silently ignored.
+	if err := applyErr(t, g, Yield{}); err == nil {
+		t.Fatal("a solo yield was accepted")
+	}
+}
+
+// TestLegacyRulesFieldIgnored: old session/room/replay JSON still carries "allowSoloYield": true. It
+// must decode (the run stays loadable) and must NOT resurrect the rule.
+func TestLegacyRulesFieldIgnored(t *testing.T) {
+	var r RuleOptions
+	if err := json.Unmarshal([]byte(`{"soloJester":true,"exactDamage":true,"allowSoloYield":true}`), &r); err != nil {
+		t.Fatalf("an old ruleset no longer decodes: %v", err)
+	}
+	if !r.LegacySoloYield {
+		t.Fatal("the deprecated field should still be readable, so a loader can log it")
+	}
+	g := scenario(t, func(g *Game) {
+		g.Rules = r
+		setEnemy(g, t, "JC")
+		g.Players[0].Hand = cards(t, "10C")
+	})
+	if g.yieldLegal() || hasAction(LegalActions(&g), "yield") {
+		t.Fatal("the legacy field resurrected solo yield")
+	}
+}
+
+// TestCoopYieldStillAlwaysLegal: the removal's real risk. At a table, a seat that cannot act must
+// always be able to yield, at every table size.
+func TestCoopYieldStillAlwaysLegal(t *testing.T) {
+	for _, seats := range []int{2, 3, 4} {
+		g := coopGame(t, seats, func(g *Game) {
+			for i := range g.Players {
+				g.Players[i].Hand = cards(t, "2C")
+			}
+			g.Players[0].Hand = cards(t, "10C") // a play exists, so yield is a choice, not a forced move
+			setEnemy(g, t, "JS")                // attack 10, so the bill is real
+		})
+		if !g.yieldLegal() || !hasAction(LegalActions(&g), "yield") {
+			t.Fatalf("%d seats: yield must be legal", seats)
+		}
+	}
+}
+
+// TestR045_CoopYieldSkipsDamageAndPowers pins the other half of the yield rule: a yield resolves
+// nothing. No damage is dealt, no suit power fires (a card is not played, so there is nothing to
+// double, shield, heal or draw), and the attack is suffered in full at step 4.
+//
+// It used to be pinned through the solo setting, which no longer exists (D-94); in co-op the rule is
+// the same and always reachable, which is why the test lives here.
+func TestR045_CoopYieldSkipsDamageAndPowers(t *testing.T) {
+	g := coopGame(t, 2, func(g *Game) {
+		g.Players[0].Hand = cards(t, "9S", "2C")
+		g.Players[1].Hand = cards(t, "2C", "3C")
+		setEnemy(g, t, "JC") // attack 10, no clubs immunity
+	})
+	before := g
+	next, events := apply(t, g, Yield{})
+
+	if next.Damage != before.Damage {
+		t.Errorf("damage went %d -> %d; a yield deals none", before.Damage, next.Damage)
+	}
+	if next.Shield != before.Shield {
+		t.Errorf("shield went %d -> %d; a yield raises none", before.Shield, next.Shield)
+	}
+	for _, ev := range events {
+		switch ev.Type {
+		case EvDamage, EvShield, EvHearts, EvDraw, EvRecruit:
+			t.Errorf("a yield fired %s", ev.Type)
+		}
+	}
+	// The attack is suffered: the bill is the whole of it, and the active seat owes it.
+	if next.Step4Required != before.EnemyAttack() {
+		t.Errorf("bill = %d, want the full attack %d", next.Step4Required, before.EnemyAttack())
+	}
+	if next.ActiveSeat != before.ActiveSeat {
+		t.Errorf("a yield at step 1 must leave the seat facing its own bill (seat %d -> %d)", before.ActiveSeat, next.ActiveSeat)
+	}
+	if len(next.Players[0].Hand) != len(before.Players[0].Hand) {
+		t.Errorf("a yield played a card: hand %d -> %d", len(before.Players[0].Hand), len(next.Players[0].Hand))
+	}
+}
+
 func TestCoopCannotActNeedsYieldToo(t *testing.T) {
 	g := coopGame(t, 2, func(g *Game) {
 		g.Players[0].Hand = nil // the active seat holds nothing
@@ -252,7 +347,6 @@ func TestCoopCannotActNeedsYieldToo(t *testing.T) {
 
 	// Solo is untouched: an empty hand loses even with yielding enabled.
 	solo := baseGame(t)
-	solo.Rules.AllowSoloYield = true
 	solo.JestersLeft = 0
 	solo.Players[0].Hand = nil
 	solo.Phase = Step1Await

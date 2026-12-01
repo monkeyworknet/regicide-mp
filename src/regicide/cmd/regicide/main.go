@@ -3,11 +3,13 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -15,6 +17,7 @@ import (
 )
 
 func main() {
+	logger := log.New(os.Stdout, "regicide ", log.LstdFlags|log.Lmsgprefix)
 	addr := flag.String("addr", ":8123", "listen address (host:port)")
 	dataDir := flag.String("data", "data", "directory for session and leaderboard data")
 	webDir := flag.String("web", "", "serve UI from this directory instead of the embedded copy (development)")
@@ -22,11 +25,28 @@ func main() {
 		"trust X-Forwarded-For from a reverse proxy (set when running behind cloudflared/nginx)")
 	botFill := flag.Duration("botfill", 0,
 		"grace before a silent seat gets a bot (default 60s; browser checks set it short)")
+	envFile := flag.String("env", "",
+		"optional .env to load before reading the sign-in config (mode 600, outside the repo)")
 	flag.Parse()
 
-	logger := log.New(os.Stdout, "regicide ", log.LstdFlags|log.Lmsgprefix)
+	// The sign-in config lives in the operator's environment file, not in the tree (no secrets in
+	// a repo). Loading it here keeps every secret out of flags and out of `ps`.
+	if *envFile != "" {
+		if err := loadEnvFile(*envFile); err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				logger.Fatalf("env %s: %v", *envFile, err)
+			}
+			// A missing file is the normal state before the operator supplies credentials, so it
+			// is a note, not a crash: staging has to run (with the fake provider) either way.
+			logger.Printf("env %s: not found, sign-in config comes from the environment", *envFile)
+		}
+	}
 
-	srv, err := server.New(server.Options{DataDir: *dataDir, WebDir: *webDir, Logger: logger, TrustProxy: *trustProxy, BotFillAfter: *botFill})
+	srv, err := server.New(server.Options{
+		DataDir: *dataDir, WebDir: *webDir, Logger: logger,
+		TrustProxy: *trustProxy, BotFillAfter: *botFill,
+		Auth: server.EnvAuthConfig(),
+	})
 	if err != nil {
 		logger.Fatalf("setup: %v", err)
 	}
@@ -75,4 +95,37 @@ func main() {
 		os.Exit(1)
 	}
 	logger.Print("stopped cleanly")
+}
+
+// loadEnvFile reads KEY=value lines into the environment. It exists so the sign-in secrets can live
+// in one mode-600 file outside the tree, the same shape the rest of the host uses, without a shell
+// wrapper that would put them in `ps`. Comments and blank lines are ignored; quotes are stripped.
+func loadEnvFile(path string) error {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		key, value, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		key = strings.TrimSpace(key)
+		value = strings.TrimSpace(value)
+		value = strings.Trim(value, `"'`)
+		if key == "" {
+			continue
+		}
+		if _, exists := os.LookupEnv(key); exists {
+			continue // an explicit environment wins over the file
+		}
+		if err := os.Setenv(key, value); err != nil {
+			return err
+		}
+	}
+	return nil
 }

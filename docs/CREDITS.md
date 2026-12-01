@@ -27,9 +27,105 @@ each committed asset path is listed here (`tools/assets/check_credits.sh`).
 
 Every file below is in git and appears here; `tools/assets/check_credits.sh` enforces it. Regenerate with `python3 tools/assets/gen_credits.py`.
 
+### Sound library (`web/sounds/`) and archive (`assets/sounds-archive/`)
+
+The refresh cues are converted from seven CC0 packs (mono, 44.1 kHz, peak-normalised to -3 dBFS); the pack name is kept as the file prefix, so a clip's origin survives being copied into the game. Those 78 cues are **archived** under `assets/sounds-archive/` for 1.1.2 - the listening pass kept the 1.1.1 mix, so they ship in no build and are served by nothing; they stay in the repository so the operator can bring one back. The home-screen playlist, the victory fanfare and the game-over stinger are four Pixabay tracks under the **Pixabay Content Licence**, which is not CC0: the game may use them and need not credit them, but the licence forbids redistributing the audio on a standalone basis. They ship inside this build only, never as a downloadable sound library of their own.
+
+| Prefix | Pack | Author | Licence | Source |
+|---|---|---|---|---|
+| `casino-audio__*` | Casino Audio | Kenney | CC0 1.0 (public domain) | https://kenney.nl/assets/casino-audio |
+| `impact-sounds__*` | Impact Sounds | Kenney | CC0 1.0 (public domain) | https://kenney.nl/assets/impact-sounds |
+| `interface-sounds__*` | Interface Sounds | Kenney | CC0 1.0 (public domain) | https://kenney.nl/assets/interface-sounds |
+| `music-jingles__*` | Music Jingles | Kenney | CC0 1.0 (public domain) | https://kenney.nl/assets/music-jingles |
+| `rpg-audio__*` | RPG Audio | Kenney | CC0 1.0 (public domain) | https://kenney.nl/assets/rpg-audio |
+| `oga-rpg-pack__*` | RPG Sound Pack | artisticdude | CC0 1.0 (public domain) | https://opengameart.org/content/rpg-sound-pack |
+| `oga-levelup-powerup__*` | Level Up / Power Up / Coin Get | wobbleboxx | CC0 1.0 (public domain) | https://opengameart.org/content/level-up-power-up-coin-get-13-sounds |
+| `track__embers-on-the-flagstone.mp3` | Embers on the Flagstone | kaazoom | Pixabay Content Licence — not CC0: no attribution is required, but the licence forbids redistributing the audio on a standalone basis | https://pixabay.com/sound-effects/musical-embers-on-the-flagstone-30-sec-edit-medieval-tavern-rpg-game-music-616108/ |
+| `track__the-happy-whistler.mp3` | The Happy Whistler | kaazoom | Pixabay Content Licence — not CC0: no attribution is required, but the licence forbids redistributing the audio on a standalone basis | https://pixabay.com/sound-effects/musical-the-happy-whistler-30-sec-edit-532434/ |
+| `track__victory-bell-fanfare.mp3` | Victory Bell Success Fanfare | emand_edroff | Pixabay Content Licence — not CC0: no attribution is required, but the licence forbids redistributing the audio on a standalone basis | https://pixabay.com/sound-effects/musical-victory-bell-success-fanfare-576275/ |
+| `track__the-piper-stinger.mp3` | The Piper Stinger | kaazoom | Pixabay Content Licence — not CC0: no attribution is required, but the licence forbids redistributing the audio on a standalone basis | https://pixabay.com/sound-effects/musical-the-piper-stinger-rpg-music-medieval-lute-638377/ |
+
 | File | Source | Attribution / constraint |
 |---|---|---|
-| `src/regicide/server/web/data/audio.json` | authored | our own work |
+| `assets/sounds-archive/casino-audio__card-fan-1.mp3` | `Casino Audio`, Kenney (https://kenney.nl/assets/casino-audio) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/casino-audio__card-fan-2.mp3` | `Casino Audio`, Kenney (https://kenney.nl/assets/casino-audio) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/casino-audio__card-place-1.mp3` | `Casino Audio`, Kenney (https://kenney.nl/assets/casino-audio) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/casino-audio__card-place-2.mp3` | `Casino Audio`, Kenney (https://kenney.nl/assets/casino-audio) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/casino-audio__card-place-3.mp3` | `Casino Audio`, Kenney (https://kenney.nl/assets/casino-audio) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/casino-audio__card-shove-1.mp3` | `Casino Audio`, Kenney (https://kenney.nl/assets/casino-audio) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/casino-audio__card-shove-2.mp3` | `Casino Audio`, Kenney (https://kenney.nl/assets/casino-audio) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/casino-audio__card-shove-3.mp3` | `Casino Audio`, Kenney (https://kenney.nl/assets/casino-audio) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/casino-audio__card-shove-4.mp3` | `Casino Audio`, Kenney (https://kenney.nl/assets/casino-audio) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/casino-audio__card-shuffle.mp3` | `Casino Audio`, Kenney (https://kenney.nl/assets/casino-audio) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/casino-audio__card-slide-1.mp3` | `Casino Audio`, Kenney (https://kenney.nl/assets/casino-audio) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/casino-audio__card-slide-2.mp3` | `Casino Audio`, Kenney (https://kenney.nl/assets/casino-audio) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/casino-audio__card-slide-3.mp3` | `Casino Audio`, Kenney (https://kenney.nl/assets/casino-audio) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/casino-audio__card-slide-4.mp3` | `Casino Audio`, Kenney (https://kenney.nl/assets/casino-audio) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/casino-audio__card-slide-5.mp3` | `Casino Audio`, Kenney (https://kenney.nl/assets/casino-audio) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/casino-audio__card-slide-6.mp3` | `Casino Audio`, Kenney (https://kenney.nl/assets/casino-audio) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/casino-audio__card-slide-8.mp3` | `Casino Audio`, Kenney (https://kenney.nl/assets/casino-audio) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/casino-audio__cards-pack-take-out-1.mp3` | `Casino Audio`, Kenney (https://kenney.nl/assets/casino-audio) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/casino-audio__chip-lay-1.mp3` | `Casino Audio`, Kenney (https://kenney.nl/assets/casino-audio) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/impact-sounds__impactBell_heavy_000.mp3` | `Impact Sounds`, Kenney (https://kenney.nl/assets/impact-sounds) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/impact-sounds__impactBell_heavy_001.mp3` | `Impact Sounds`, Kenney (https://kenney.nl/assets/impact-sounds) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/impact-sounds__impactMetal_light_000.mp3` | `Impact Sounds`, Kenney (https://kenney.nl/assets/impact-sounds) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/impact-sounds__impactMetal_light_002.mp3` | `Impact Sounds`, Kenney (https://kenney.nl/assets/impact-sounds) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/impact-sounds__impactMetal_medium_000.mp3` | `Impact Sounds`, Kenney (https://kenney.nl/assets/impact-sounds) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/impact-sounds__impactPlank_medium_000.mp3` | `Impact Sounds`, Kenney (https://kenney.nl/assets/impact-sounds) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/impact-sounds__impactPlate_heavy_000.mp3` | `Impact Sounds`, Kenney (https://kenney.nl/assets/impact-sounds) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/impact-sounds__impactPlate_light_000.mp3` | `Impact Sounds`, Kenney (https://kenney.nl/assets/impact-sounds) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/impact-sounds__impactPlate_medium_001.mp3` | `Impact Sounds`, Kenney (https://kenney.nl/assets/impact-sounds) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/impact-sounds__impactPunch_heavy_000.mp3` | `Impact Sounds`, Kenney (https://kenney.nl/assets/impact-sounds) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/impact-sounds__impactPunch_heavy_001.mp3` | `Impact Sounds`, Kenney (https://kenney.nl/assets/impact-sounds) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/impact-sounds__impactPunch_heavy_002.mp3` | `Impact Sounds`, Kenney (https://kenney.nl/assets/impact-sounds) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/impact-sounds__impactPunch_medium_000.mp3` | `Impact Sounds`, Kenney (https://kenney.nl/assets/impact-sounds) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/impact-sounds__impactSoft_heavy_000.mp3` | `Impact Sounds`, Kenney (https://kenney.nl/assets/impact-sounds) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/impact-sounds__impactSoft_heavy_001.mp3` | `Impact Sounds`, Kenney (https://kenney.nl/assets/impact-sounds) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/impact-sounds__impactSoft_heavy_002.mp3` | `Impact Sounds`, Kenney (https://kenney.nl/assets/impact-sounds) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/impact-sounds__impactSoft_heavy_003.mp3` | `Impact Sounds`, Kenney (https://kenney.nl/assets/impact-sounds) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/impact-sounds__impactWood_heavy_000.mp3` | `Impact Sounds`, Kenney (https://kenney.nl/assets/impact-sounds) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/impact-sounds__impactWood_heavy_001.mp3` | `Impact Sounds`, Kenney (https://kenney.nl/assets/impact-sounds) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/impact-sounds__impactWood_light_000.mp3` | `Impact Sounds`, Kenney (https://kenney.nl/assets/impact-sounds) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/impact-sounds__impactWood_light_002.mp3` | `Impact Sounds`, Kenney (https://kenney.nl/assets/impact-sounds) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/interface-sounds__confirmation_002.mp3` | `Interface Sounds`, Kenney (https://kenney.nl/assets/interface-sounds) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/music-jingles__jingles_PIZZI00.mp3` | `Music Jingles`, Kenney (https://kenney.nl/assets/music-jingles) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/music-jingles__jingles_PIZZI04.mp3` | `Music Jingles`, Kenney (https://kenney.nl/assets/music-jingles) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/music-jingles__jingles_PIZZI05.mp3` | `Music Jingles`, Kenney (https://kenney.nl/assets/music-jingles) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/music-jingles__jingles_PIZZI10.mp3` | `Music Jingles`, Kenney (https://kenney.nl/assets/music-jingles) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/music-jingles__jingles_PIZZI16.mp3` | `Music Jingles`, Kenney (https://kenney.nl/assets/music-jingles) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/oga-levelup-powerup__Downer01.mp3` | `Level Up / Power Up / Coin Get`, wobbleboxx (https://opengameart.org/content/level-up-power-up-coin-get-13-sounds) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/oga-levelup-powerup__Upper01.mp3` | `Level Up / Power Up / Coin Get`, wobbleboxx (https://opengameart.org/content/level-up-power-up-coin-get-13-sounds) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/oga-rpg-pack__armor-light.mp3` | `RPG Sound Pack`, artisticdude (https://opengameart.org/content/rpg-sound-pack) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/oga-rpg-pack__beads.mp3` | `RPG Sound Pack`, artisticdude (https://opengameart.org/content/rpg-sound-pack) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/oga-rpg-pack__chainmail1.mp3` | `RPG Sound Pack`, artisticdude (https://opengameart.org/content/rpg-sound-pack) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/oga-rpg-pack__chainmail2.mp3` | `RPG Sound Pack`, artisticdude (https://opengameart.org/content/rpg-sound-pack) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/oga-rpg-pack__coin2.mp3` | `RPG Sound Pack`, artisticdude (https://opengameart.org/content/rpg-sound-pack) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/oga-rpg-pack__coin3.mp3` | `RPG Sound Pack`, artisticdude (https://opengameart.org/content/rpg-sound-pack) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/oga-rpg-pack__giant1.mp3` | `RPG Sound Pack`, artisticdude (https://opengameart.org/content/rpg-sound-pack) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/oga-rpg-pack__magic1.mp3` | `RPG Sound Pack`, artisticdude (https://opengameart.org/content/rpg-sound-pack) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/oga-rpg-pack__metal-ringing.mp3` | `RPG Sound Pack`, artisticdude (https://opengameart.org/content/rpg-sound-pack) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/oga-rpg-pack__metal-small2.mp3` | `RPG Sound Pack`, artisticdude (https://opengameart.org/content/rpg-sound-pack) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/oga-rpg-pack__spell.mp3` | `RPG Sound Pack`, artisticdude (https://opengameart.org/content/rpg-sound-pack) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/oga-rpg-pack__swing.mp3` | `RPG Sound Pack`, artisticdude (https://opengameart.org/content/rpg-sound-pack) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/oga-rpg-pack__swing2.mp3` | `RPG Sound Pack`, artisticdude (https://opengameart.org/content/rpg-sound-pack) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/oga-rpg-pack__swing3.mp3` | `RPG Sound Pack`, artisticdude (https://opengameart.org/content/rpg-sound-pack) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/oga-rpg-pack__sword-unsheathe.mp3` | `RPG Sound Pack`, artisticdude (https://opengameart.org/content/rpg-sound-pack) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/oga-rpg-pack__sword-unsheathe2.mp3` | `RPG Sound Pack`, artisticdude (https://opengameart.org/content/rpg-sound-pack) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/rpg-audio__bookClose.mp3` | `RPG Audio`, Kenney (https://kenney.nl/assets/rpg-audio) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/rpg-audio__bookFlip1.mp3` | `RPG Audio`, Kenney (https://kenney.nl/assets/rpg-audio) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/rpg-audio__bookFlip2.mp3` | `RPG Audio`, Kenney (https://kenney.nl/assets/rpg-audio) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/rpg-audio__bookFlip3.mp3` | `RPG Audio`, Kenney (https://kenney.nl/assets/rpg-audio) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/rpg-audio__chop.mp3` | `RPG Audio`, Kenney (https://kenney.nl/assets/rpg-audio) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/rpg-audio__creak1.mp3` | `RPG Audio`, Kenney (https://kenney.nl/assets/rpg-audio) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/rpg-audio__doorClose_3.mp3` | `RPG Audio`, Kenney (https://kenney.nl/assets/rpg-audio) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/rpg-audio__dropLeather.mp3` | `RPG Audio`, Kenney (https://kenney.nl/assets/rpg-audio) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/rpg-audio__handleCoins.mp3` | `RPG Audio`, Kenney (https://kenney.nl/assets/rpg-audio) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/rpg-audio__handleCoins2.mp3` | `RPG Audio`, Kenney (https://kenney.nl/assets/rpg-audio) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/rpg-audio__handleSmallLeather.mp3` | `RPG Audio`, Kenney (https://kenney.nl/assets/rpg-audio) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/rpg-audio__knifeSlice.mp3` | `RPG Audio`, Kenney (https://kenney.nl/assets/rpg-audio) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/rpg-audio__knifeSlice2.mp3` | `RPG Audio`, Kenney (https://kenney.nl/assets/rpg-audio) | CC0 1.0 (public domain) |
+| `assets/sounds-archive/rpg-audio__metalPot1.mp3` | `RPG Audio`, Kenney (https://kenney.nl/assets/rpg-audio) | CC0 1.0 (public domain) |
+| `src/regicide/server/web/data/audio.json` | generated by `tools/assets/build_audio_manifest.py` | our own work |
 | `src/regicide/server/web/data/cardtext.json` | generated by `tools/assets/gen_cardtext.py` | our own work |
 | `src/regicide/server/web/data/themes.json` | our own work | authored |
 | `src/regicide/server/web/img/8bit/10c.webp` | our own work | authored |
@@ -96,6 +192,7 @@ Every file below is in git and appears here; `tools/assets/check_credits.sh` enf
 | `src/regicide/server/web/img/backs/purple.webp` | `artifacts/Card_Game_GFX.zip` card backs → WebP | supplied for this non-commercial fan build — card back |
 | `src/regicide/server/web/img/backs/red.webp` | `artifacts/Card_Game_GFX.zip` card backs → WebP | supplied for this non-commercial fan build — card back |
 | `src/regicide/server/web/img/brand/crown.svg` | our own work | authored |
+| `src/regicide/server/web/img/brand/jester-cap.svg` | our own work | authored |
 | `src/regicide/server/web/img/furniture/chip_black.webp` | `artifacts/Card_Game_GFX.zip` dice/chips → WebP | supplied for this non-commercial fan build |
 | `src/regicide/server/web/img/furniture/chip_blue.webp` | `artifacts/Card_Game_GFX.zip` dice/chips → WebP | supplied for this non-commercial fan build |
 | `src/regicide/server/web/img/furniture/chip_green.webp` | `artifacts/Card_Game_GFX.zip` dice/chips → WebP | supplied for this non-commercial fan build |
@@ -301,6 +398,10 @@ Every file below is in git and appears here; `tools/assets/check_credits.sh` enf
 | `src/regicide/server/web/sfx/synth_ui_click.ogg` | synthesised by `tools/assets/synth_sfx.py` | our own work (numpy → ffmpeg) |
 | `src/regicide/server/web/sfx/turn_start.ogg` | `artifacts/CrispCards_Free_Sampler.zip` → `OGG/` | Crisp Cards sampler licence: embed-only, no pack redistribution; credit Anipixels |
 | `src/regicide/server/web/sfx/victory.ogg` | `artifacts/CrispCards_Free_Sampler.zip` → `OGG/` | Crisp Cards sampler licence: embed-only, no pack redistribution; credit Anipixels |
+| `src/regicide/server/web/sounds/track__embers-on-the-flagstone.mp3` | Pixabay — Embers on the Flagstone, kaazoom (https://pixabay.com/sound-effects/musical-embers-on-the-flagstone-30-sec-edit-medieval-tavern-rpg-game-music-616108/) | Pixabay Content Licence — not CC0: no attribution is required, but the licence forbids redistributing the audio on a standalone basis |
+| `src/regicide/server/web/sounds/track__the-happy-whistler.mp3` | Pixabay — The Happy Whistler, kaazoom (https://pixabay.com/sound-effects/musical-the-happy-whistler-30-sec-edit-532434/) | Pixabay Content Licence — not CC0: no attribution is required, but the licence forbids redistributing the audio on a standalone basis |
+| `src/regicide/server/web/sounds/track__the-piper-stinger.mp3` | Pixabay — The Piper Stinger, kaazoom (https://pixabay.com/sound-effects/musical-the-piper-stinger-rpg-music-medieval-lute-638377/) | Pixabay Content Licence — not CC0: no attribution is required, but the licence forbids redistributing the audio on a standalone basis |
+| `src/regicide/server/web/sounds/track__victory-bell-fanfare.mp3` | Pixabay — Victory Bell Success Fanfare, emand_edroff (https://pixabay.com/sound-effects/musical-victory-bell-success-fanfare-576275/) | Pixabay Content Licence — not CC0: no attribution is required, but the licence forbids redistributing the audio on a standalone basis |
 
 ## Not committed
 

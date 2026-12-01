@@ -1,17 +1,33 @@
 package engine
 
-import "strconv"
+import (
+	"fmt"
+	"strconv"
+)
 
 // NewGame builds a solo game (or a multiplayer game when NumPlayers > 1) and
 // performs setup: shuffle Kings, Queens, Jacks, stack the castle, shuffle the
 // tavern, deal hands, reveal the first enemy. The shuffle order is fixed so a
 // seed reproduces the same game everywhere (docs/PLAN.md §4.4).
 func NewGame(opts SetupOptions, r Rand) Game {
+	g, err := NewGameWithOpening(opts, r)
+	if err != nil {
+		panic(err)
+	}
+	return g
+}
+
+func NewGameWithOpening(opts SetupOptions, r Rand) (Game, error) {
 	if opts.NumPlayers <= 0 {
 		opts.NumPlayers = 1
 	}
 	if opts.Theme == "" {
 		opts.Theme = "official"
+	}
+	if opts.Opening != nil {
+		if err := validateOpening(opts.Opening, opts.NumPlayers); err != nil {
+			return Game{}, err
+		}
 	}
 	g := Game{
 		Version:    Version,
@@ -35,6 +51,14 @@ func NewGame(opts SetupOptions, r Rand) Game {
 	for seat := 0; seat < opts.NumPlayers; seat++ {
 		g.Players[seat].Hand = g.draw(g.Players[seat].Hand, g.MaxHand)
 	}
+	// A lesson authors its own board, and the log is what the History panel and the replay believe, so the
+	// opening is applied BEFORE the deal's events are recorded. Applying it afterwards (the previous order)
+	// left a setup note counting the seeded piles and a reveal naming a royal that was never on the table
+	// (F9). revealNext must then be skipped: it would strip the authored castle's top card and overwrite the
+	// authored enemy with it.
+	if opts.Opening != nil {
+		applyOpening(&g, opts.Opening)
+	}
 	g.log(Event{
 		Type:   EvSetup,
 		Amount: opts.NumPlayers,
@@ -42,10 +66,12 @@ func NewGame(opts SetupOptions, r Rand) Game {
 	})
 
 	g.TurnNo = 1
-	g.revealNext()
+	if opts.Opening == nil {
+		g.revealNext()
+	}
 	g.log(Event{Type: EvEnemyReveal, Cards: []CardID{g.Enemy.ID}})
 	g.enterTurnStart()
-	return g
+	return g, nil
 }
 
 // buildCastle returns the castle deck with the next card to reveal at index 0:
@@ -192,7 +218,7 @@ func (g *Game) yieldLegal() bool {
 		return false
 	}
 	if len(g.Players) == 1 {
-		return g.Rules.AllowSoloYield
+		return false
 	}
 	for i, p := range g.Players {
 		if i != g.ActiveSeat && !p.YieldedLastTurn {
@@ -286,3 +312,115 @@ func (g *Game) canFlipJester() bool {
 
 // gameOver reports whether the game reached a terminal phase.
 func (g *Game) gameOver() bool { return g.Phase == Won || g.Phase == Lost }
+
+func validateOpening(o *Opening, numPlayers int) error {
+	seen := map[CardID]bool{}
+	check := func(id CardID) error {
+		if !validCardID(id) {
+			return fmt.Errorf("unknown card %s", id)
+		}
+		if seen[id] {
+			return fmt.Errorf("duplicate card %s", id)
+		}
+		seen[id] = true
+		return nil
+	}
+	if err := check(o.Enemy); err != nil {
+		return err
+	}
+	for _, id := range o.Castle {
+		if err := check(id); err != nil {
+			return err
+		}
+	}
+	for _, id := range o.Hand {
+		if err := check(id); err != nil {
+			return err
+		}
+	}
+	for _, id := range o.Tavern {
+		if err := check(id); err != nil {
+			return err
+		}
+	}
+	for _, id := range o.Discard {
+		if err := check(id); err != nil {
+			return err
+		}
+	}
+	// Ranks matter, not only identities: a number card authored as the Enemy reads as 0 health
+	// (EnemyStats is a royal table), so the first play silently "defeated" it instead of the registry
+	// refusing the lesson (F12). The castle is royals; hand, tavern and discard are everything else.
+	royal := func(id CardID) bool {
+		c, _ := cardFromID(id)
+		return c.Rank == Jack || c.Rank == Queen || c.Rank == King
+	}
+	if !royal(o.Enemy) {
+		return fmt.Errorf("enemy %s is not a royal", o.Enemy)
+	}
+	for _, id := range o.Castle {
+		if !royal(id) {
+			return fmt.Errorf("castle card %s is not a royal", id)
+		}
+	}
+	for _, list := range [][]CardID{o.Hand, o.Tavern, o.Discard} {
+		for _, id := range list {
+			if royal(id) {
+				return fmt.Errorf("%s is a royal outside the castle", id)
+			}
+		}
+	}
+	if len(o.Hand) > MaxHandSize(numPlayers) {
+		return fmt.Errorf("hand too large")
+	}
+	if o.JestersLeft < 0 || o.JestersLeft > 2 {
+		return fmt.Errorf("jesters out of range")
+	}
+	return nil
+}
+
+func cardFromID(id CardID) (Card, bool) {
+	for _, s := range suits {
+		for r := Ace; r <= King; r++ {
+			if NewCard(r, s).ID == id {
+				return NewCard(r, s), true
+			}
+		}
+	}
+	if id == "J1" || id == "J2" {
+		return Card{ID: id, Rank: Joker, Suit: NoSuit}, true
+	}
+	return Card{}, false
+}
+
+func validCardID(id CardID) bool {
+	_, ok := cardFromID(id)
+	return ok
+}
+
+func engineCard(id CardID) Card {
+	c, _ := cardFromID(id)
+	c.ID = id
+	return c
+}
+
+func applyOpening(g *Game, o *Opening) {
+	g.Enemy = engineCard(o.Enemy)
+	g.Castle = make([]Card, 0, len(o.Castle))
+	for _, id := range o.Castle {
+		g.Castle = append(g.Castle, engineCard(id))
+	}
+	g.Players[0].Hand = make([]Card, 0, len(o.Hand))
+	for _, id := range o.Hand {
+		g.Players[0].Hand = append(g.Players[0].Hand, engineCard(id))
+	}
+	g.Tavern = make([]Card, 0, len(o.Tavern))
+	for _, id := range o.Tavern {
+		g.Tavern = append(g.Tavern, engineCard(id))
+	}
+	g.Discard = make([]Card, 0, len(o.Discard))
+	for _, id := range o.Discard {
+		g.Discard = append(g.Discard, engineCard(id))
+	}
+	g.JestersLeft = o.JestersLeft
+}

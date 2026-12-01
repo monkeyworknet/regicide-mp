@@ -64,6 +64,11 @@ type RoomSeat struct {
 	// the table (the rules never shrink) but has no owner until the host gives it to
 	// a bot or a new device.
 	Left bool `json:"left,omitempty"`
+	// Kicked marks a seat the host removed from a dealt table. It is Left for the chair's purposes (a bot
+	// may hold it) but it is NOT the player's choice, so the run is recorded for neither a win nor a loss
+	// (C11): the host must not be able to tax someone's record.
+	Kicked     bool   `json:"kicked,omitempty"`
+	AccountSub string `json:"accountSub,omitempty"`
 
 	// RejoinKeyHash is set while the host is holding a reconnect link open for this
 	// seat (D-42). The key itself lives only in the host's browser: the server keeps
@@ -95,6 +100,13 @@ type RoomInfo struct {
 	HostSeat  int    `json:"hostSeat"`
 	MaxSeats  int    `json:"maxSeats"`
 	Lobby     bool   `json:"lobby"`
+	// Rematch marks a table whose game is over and whose seats are waiting for the next
+	// deal (D-102). It is NOT a second spelling of Lobby: Lobby stays what it always was,
+	// a room that has never been dealt, and a rematch room keeps its seats, its tokens,
+	// its names and the finished game. Every path that asks "is this a waiting room?"
+	// therefore has to ask this question too, and the ones that ask "are the chairs
+	// fixed?" must answer yes here.
+	Rematch bool `json:"rematch,omitempty"`
 	// AllowWatch is the host's switch for spectators. Off means the watch endpoints
 	// answer 403 and any open watcher is dropped on its next request.
 	AllowWatch bool `json:"allowWatch"`
@@ -218,7 +230,12 @@ func (s *Store) CreateRoomWith(theme string, rules engine.RuleOptions, openHands
 	s.sess[sess.ID] = sess
 	s.roomIndex[code] = sess.ID
 	s.mu.Unlock()
-	if err := s.persist(sess); err != nil {
+	// The host is handed a seat token and the lobby it acts on, so this snapshot is a
+	// confirmed write: queued under the session lock, waited for outside it.
+	sess.mu.Lock()
+	wait := s.persistConfirmedLocked(sess)
+	sess.mu.Unlock()
+	if err := wait.wait(); err != nil {
 		return nil, 0, "", err
 	}
 	return sess, 0, token, nil
@@ -241,9 +258,17 @@ func (s *Store) remapStreams(sess *Session, removed int, remap map[int]int) {
 
 // SetRoomRules changes the rule switches a lobby will deal with. Host only, and
 // only before the deal: rules are frozen per run.
-func (s *Store) SetRoomRules(sess *Session, hostSeat int, rules engine.RuleOptions) error {
+func (s *Store) SetRoomRules(sess *Session, hostSeat int, rules engine.RuleOptions) (err error) {
+	// The answer is the lobby the host sets and then deals from, so the snapshot is
+	// confirmed: enqueue under the lock, wait after the deferred unlock (D-99).
+	var wait *writeWait
 	sess.mu.Lock()
-	defer sess.mu.Unlock()
+	defer func() {
+		sess.mu.Unlock()
+		if wait != nil && err == nil {
+			err = wait.wait()
+		}
+	}()
 	if sess.Room == nil {
 		return ErrNoRoom
 	}
@@ -253,6 +278,8 @@ func (s *Store) SetRoomRules(sess *Session, hostSeat int, rules engine.RuleOptio
 	if hostSeat != sess.Room.HostSeat {
 		return ErrNotHost
 	}
+	// A rematch lobby is a dealt table for the settings: it plays on with the rules the
+	// finished game used, and the switches belong to a room that has never been dealt.
 	if !sess.Room.Lobby {
 		return ErrRoomStarted
 	}
@@ -264,7 +291,8 @@ func (s *Store) SetRoomRules(sess *Session, hostSeat int, rules engine.RuleOptio
 	sess.Pending.Rules = rules
 	sess.Seq++
 	sess.UpdatedAt = s.now()
-	return s.persistLocked(sess)
+	wait = s.persistConfirmedLocked(sess)
+	return nil
 }
 
 // SetRoomTheme changes the card set the next deal uses. Host only, and only before
@@ -277,9 +305,17 @@ func (s *Store) SetRoomTheme(sess *Session, hostSeat int, theme string) error {
 // pick (a caller that does not care) keeps the request on file; a list replaces it,
 // and an empty list clears it. The deal resolves whatever is on file against the new
 // theme, so a generated pair follows the deck and a hand pick stays put.
-func (s *Store) SetRoomThemeWith(sess *Session, hostSeat int, theme string, pick JokerPick) error {
+func (s *Store) SetRoomThemeWith(sess *Session, hostSeat int, theme string, pick JokerPick) (err error) {
+	// Same board as the rules: a restart just after the answer must not deal the
+	// old deck. Enqueue under the lock, wait after the deferred unlock.
+	var wait *writeWait
 	sess.mu.Lock()
-	defer sess.mu.Unlock()
+	defer func() {
+		sess.mu.Unlock()
+		if wait != nil && err == nil {
+			err = wait.wait()
+		}
+	}()
 	if sess.Room == nil {
 		return ErrNoRoom
 	}
@@ -289,6 +325,8 @@ func (s *Store) SetRoomThemeWith(sess *Session, hostSeat int, theme string, pick
 	if hostSeat != sess.Room.HostSeat {
 		return ErrNotHost
 	}
+	// Same rule as the table settings: the deck is frozen per run, and a rematch lobby is
+	// waiting for its own run with the deck the finished one played.
 	if !sess.Room.Lobby {
 		return ErrRoomStarted
 	}
@@ -306,7 +344,8 @@ func (s *Store) SetRoomThemeWith(sess *Session, hostSeat int, theme string, pick
 	}
 	sess.Seq++
 	sess.UpdatedAt = s.now()
-	return s.persistLocked(sess)
+	wait = s.persistConfirmedLocked(sess)
+	return nil
 }
 
 // maxWatchers bounds the presence budget: each spectator holds a stream and posts
@@ -367,6 +406,8 @@ func (s *Store) AddWatcher(sess *Session) (string, error) {
 	if sess.Room == nil {
 		return "", ErrNoRoom
 	}
+	// A finished table takes no new spectator, and that covers a rematch lobby: the board on
+	// screen is the game that is over, not a game to watch (D-102).
 	if !sess.Room.Lobby && (sess.Game.Phase == engine.Won || sess.Game.Phase == engine.Lost) {
 		return "", ErrRoomStarted
 	}
@@ -531,7 +572,8 @@ func (s *Store) SetWatchSettings(sess *Session, hostSeat int, allowed, hands boo
 	}
 	sess.Seq++
 	sess.UpdatedAt = s.now()
-	return s.persistLocked(sess)
+	s.enqueuePersistLocked(sess)
+	return nil
 }
 
 // Projection is one viewer's whole view of a table, taken under a single lock.
@@ -549,16 +591,32 @@ type Projection struct {
 	Seat       int
 	Spectator  bool
 	WatchingAs int
+	// StateBehind says a session snapshot was dropped and the saved file is older
+	// than this projection until a later snapshot lands (T2.4). It is set for a seat
+	// only: a spectator holds no seat and is not owed the table's save state.
+	StateBehind bool
 }
 
 // projectLocked builds the projection. The caller holds sess.mu, and the returned
 // values are copies: nothing in them points back into the session.
 func (s *Store) projectLocked(sess *Session, seat int, spectator bool, as int, now time.Time) Projection {
-	p := Projection{Seat: seat, Spectator: spectator, WatchingAs: -1}
+	// One read of the seat book for the whole projection. The room view and the board's
+	// player rail are both named from this map, so they cannot disagree: the previous
+	// shape read the book once here and again when it named the rail, and a rename in
+	// between produced a response that described two different tables (F-3).
+	names := seatNamesLocked(sess)
+	p := Projection{Seat: seat, Spectator: spectator, WatchingAs: -1, StateBehind: !spectator && sess.stateBehindLocked()}
 	if sess.Room != nil {
+		// A rematch lobby is NOT a lobby for this flag: its board is the finished game, which
+		// the end sheet and the log reader must still be able to show (D-102). It travels as a
+		// normal projection, and the room view says rematch so a client can tell the two apart.
 		p.Lobby = sess.Room.Lobby
 	}
-	p.Room = viewRoomLocked(sess, seat, now)
+	p.Room = viewRoomLocked(sess, seat, now, names)
+	// Tests only: forces a rename in the window a two-read projection would expose.
+	if s.projectHook != nil {
+		s.projectHook(sess)
+	}
 	// The sequence belongs to the room, not to the game: a lobby has one too, and a
 	// client that is about to deal needs it (F-33).
 	p.Seq = sess.Seq
@@ -601,9 +659,9 @@ func (s *Store) projectLocked(sess *Session, seat int, spectator bool, as int, n
 		p.State.Seed = ""
 		p.State.SeedVisible = false
 	}
-	// Names are resolved here, inside the lock: a rename is a seat-book write.
+	// Names come from the projection's snapshot, not from a second read of the book.
 	for i := range p.State.Players {
-		p.State.Players[i].Name = seatNameLocked(sess, p.State.Players[i].Seat)
+		p.State.Players[i].Name = names[p.State.Players[i].Seat]
 	}
 	return p
 }
@@ -611,13 +669,18 @@ func (s *Store) projectLocked(sess *Session, seat int, spectator bool, as int, n
 // lobbyFacts answers the one question the DELETE path asks — the room's code and
 // whether it has been dealt to — in one lock. It used to read the code first and the
 // lobby flag second, which is two lock round trips for one fact.
+//
+// A rematch lobby has been dealt to: it keeps its seats, the finished game and the log, so
+// DELETE must cancel it rather than destroy it, exactly as it does for a live or finished
+// table (D-102 item 4). Lobby alone would say otherwise if the rematch state were ever
+// written into that flag, which is why both are asked here.
 func (s *Store) lobbyFacts(sess *Session) (code string, lobby bool, started bool) {
 	sess.mu.Lock()
 	defer sess.mu.Unlock()
 	if sess.Room == nil {
 		return "", false, false
 	}
-	return sess.Room.Code, sess.Room.Lobby, !sess.Room.Lobby
+	return sess.Room.Code, sess.Room.Lobby, !sess.Room.Lobby || sess.Room.Rematch
 }
 
 // roomFacts reads the room's code and host seat under the session lock.
@@ -689,6 +752,11 @@ const (
 // touchAt stamps a seat's last-seen time with the caller's clock. Caller holds sess.mu.
 // ApplyFor repeats this loop for the acting seat, so it lives here once.
 func (s *Store) touchAt(sess *Session, seat int, now time.Time) {
+	// A solo session has no room: the lesson bot drives the same apply path, and a nil Room here
+	// crashed the server the first time it was asked to play a solo seat.
+	if sess.Room == nil {
+		return
+	}
 	for i := range sess.Room.Seats {
 		if sess.Room.Seats[i].Seat == seat {
 			sess.Room.Seats[i].LastSeen = now
@@ -722,11 +790,11 @@ func (s *Store) TouchSeat(sess *Session, seat int) {
 		sess.Seq++
 		s.enqueuePersistLocked(sess)
 	}
-	start, stop := reconcileBotsLocked(sess)
+	start, stop, done := reconcileBotsLocked(sess)
 	// Someone is here, and this is the cheapest place to notice that the host is not.
 	s.electHostLocked(sess, now)
 	sess.mu.Unlock()
-	goStartBot(s, sess, start, stop)
+	goStartBot(s, sess, start, stop, done)
 	if reclaimed {
 		s.Publish(sess, "bot")
 	}
@@ -737,9 +805,18 @@ func (s *Store) TouchSeat(sess *Session, seat int) {
 
 // Cancel ends the table for everyone. The room file stays until the GC so the other
 // seats can read the reason instead of seeing the room vanish mid-turn.
-func (s *Store) Cancel(sess *Session, hostSeat int) error {
+func (s *Store) Cancel(sess *Session, hostSeat int) (err error) {
+	// The answer is the cancelled board: a crash before the snapshot landed would
+	// bring the table back live and let somebody join it. Enqueue under the lock,
+	// wait after the deferred unlock.
+	var wait *writeWait
 	sess.mu.Lock()
-	defer sess.mu.Unlock()
+	defer func() {
+		sess.mu.Unlock()
+		if wait != nil && err == nil {
+			err = wait.wait()
+		}
+	}()
 	if sess.Room == nil {
 		return ErrNoRoom
 	}
@@ -748,13 +825,20 @@ func (s *Store) Cancel(sess *Session, hostSeat int) error {
 	}
 	sess.Room.Cancelled = true
 	sess.Room.Lobby = false
+	// Cancelled dominates the rematch state: every route that asks either question refuses a
+	// cancelled table, so a rematch lobby the host closes cannot be dealt from or replayed.
 	sess.Seq++
 	sess.UpdatedAt = s.now()
-	return s.persistLocked(sess)
+	wait = s.persistConfirmedLocked(sess)
+	return nil
 }
 
 // Start deals the game. Every seat must be ready and at least two seats must be
 // taken; after that the lobby is closed and the seats are fixed.
+//
+// It is the ONLY place that deals. A rematch lobby is dealt from here too, which is what
+// keeps the finished game's log and result downloadable until the next deal: the rotation
+// happens when the new game begins, not when the host asks for one (D-102 item 3).
 func (s *Store) Start(sess *Session, seat int, expectedSeq int) error {
 	sess.mu.Lock()
 	if expectedSeq >= 0 && expectedSeq != sess.Seq {
@@ -765,9 +849,17 @@ func (s *Store) Start(sess *Session, seat int, expectedSeq int) error {
 		sess.mu.Unlock()
 		return ErrNoRoom
 	}
-	if !sess.Room.Lobby {
+	// A rematch lobby is dealt from like a fresh one. Anything else that has been dealt
+	// -- a live game, a finished one nobody asked to replay -- still refuses.
+	if !sess.Room.Lobby && !sess.Room.Rematch {
 		sess.mu.Unlock()
 		return ErrRoomStarted
+	}
+	// A cancelled table is not dealable, including a rematch lobby the host has just
+	// closed: Cancel leaves Rematch set, and only this check stands between the two.
+	if sess.Room.Cancelled {
+		sess.mu.Unlock()
+		return ErrCancelled
 	}
 	if seat != sess.Room.HostSeat {
 		sess.mu.Unlock()
@@ -793,6 +885,15 @@ func (s *Store) Start(sess *Session, seat int, expectedSeq int) error {
 		return ErrNotReady
 	}
 
+	// A rematch starts a new run over the same seats: the finished game's log takes its
+	// numbered name now, so everything the result sheet offers was still there while the
+	// table waited (D-47), and the lobby flag that made this room a waiting room goes. The
+	// rotation travels with the log reset below, so both run on the writer, not under the lock.
+	rotate := sess.Room.Rematch
+	if rotate {
+		sess.Room.Rematch = false
+	}
+
 	seed := sess.Pending.Seed
 	seedRandom := seed == ""
 	if seedRandom {
@@ -808,34 +909,61 @@ func (s *Store) Start(sess *Session, seat int, expectedSeq int) error {
 	}, engine.NewSeededRand(seed))
 	sess.Room.Lobby = false
 	sess.revealUntil = time.Time{}
-	start, stop := reconcileBotsLocked(sess)
+	// A new log starts clean: degraded described the log that just rotated, and carrying
+	// the flag forward would warn the host about a replay that is complete (F-8).
+	sess.degraded = false
+	// The first deal of a table is a run like any other: without an id it cannot be recorded
+	// exactly once, and a replayed request would count the same game twice. The counter has its own
+	// leaf mutex (runMu), because this code already holds the session lock and the store lock is
+	// taken in store -> session order by GC.
+	s.runMu.Lock()
+	s.runCounter++
+	sess.RunID = s.runCounter
+	s.runMu.Unlock()
+	sess.Counted = false
+	start, stop, done := reconcileBotsLocked(sess)
 	sess.Seq++
 	sess.UpdatedAt = now
 	sess.cache = map[string]cachedAction{}
-	s.startReplay(sess)
-	err := s.persistLocked(sess)
+	s.startReplayLocked(sess, rotate)
+	// The deal is the board every seat acts on next, so the snapshot is a confirmed
+	// write: queued under the lock, waited for after releasing it.
+	wait := s.persistConfirmedLocked(sess)
 	sess.mu.Unlock()
-	goStartBot(s, sess, start, stop)
-	return err
+	goStartBot(s, sess, start, stop, done)
+	return wait.wait()
 }
 
-// PlayAgain re-deals the table that just finished: the same seats, the same rules, a
-// fresh seed. The previous log is renamed, never truncated — a host who downloaded it
-// after the result still has the game they played (D-47).
-func (s *Store) PlayAgain(sess *Session, hostSeat, expectedSeq int) error {
+// PlayAgain puts the table that just finished back into a waiting room: the same code,
+// the same seats, tokens and names, the same finished game on screen (D-102). It deals
+// nothing — Start does — so the result and the log stay readable and downloadable while
+// the players decide, and the next deal is a new run with a new random seed.
+func (s *Store) PlayAgain(sess *Session, hostSeat, expectedSeq int) (err error) {
+	// The rematch lobby is the headline state players see after this answer, and the
+	// next Start checks the sequence it carries. A restart before the snapshot landed
+	// would restore the finished table; the write is confirmed (T1.3's restart proof).
+	var wait *writeWait
 	sess.mu.Lock()
-	defer sess.mu.Unlock()
+	defer func() {
+		sess.mu.Unlock()
+		if wait != nil && err == nil {
+			err = wait.wait()
+		}
+	}()
 	if sess.Room == nil {
 		return ErrNoRoom
+	}
+	if sess.Room.Cancelled {
+		return ErrCancelled
 	}
 	if hostSeat != sess.Room.HostSeat {
 		return ErrNotHost
 	}
 	if sess.Room.Lobby {
-		return ErrRoomStarted // there is no finished game to re-deal
+		return ErrRoomStarted // there is no finished game to replay
 	}
-	// Only a finished game may be re-dealt. Without this one POST /again during a live
-	// game rotated the log and re-dealt the table from under three players.
+	// Only a finished game may be replayed. Without this one POST /again during a live
+	// game put the table into a rematch lobby under three players.
 	if sess.Game.Phase != engine.Won && sess.Game.Phase != engine.Lost {
 		return ErrRoomStarted
 	}
@@ -845,32 +973,44 @@ func (s *Store) PlayAgain(sess *Session, hostSeat, expectedSeq int) error {
 	if sess.Pending == nil {
 		return ErrNotReady
 	}
-	// The old log keeps its evidence under a numbered name.
-	s.rotateReplay(sess)
-
-	seed := sess.Pending.Seed
-	seedRandom := seed == ""
-	if seedRandom {
-		seed = engine.RandomSeed()
+	if sess.Room.Rematch {
+		return ErrRoomStarted // already waiting for the next deal; /again is not a queue
 	}
-	sess.Game = engine.NewGame(engine.SetupOptions{
-		Seed:       seed,
-		SeedRandom: seedRandom,
-		Theme:      sess.Pending.Theme,
-		Jokers:     dealJokers(sess.Pending.Theme, sess.Pending.Jokers, sess.Pending.JokersCustom, seed),
-		Rules:      sess.Pending.Rules,
-		NumPlayers: len(sess.Room.Seats),
-	}, engine.NewSeededRand(seed))
-	sess.Room.Cancelled = false
+	now := s.now()
+	sess.Room.Rematch = true
+	// Left and Kicked described the game that just ended. A seat that still has a token has
+	// an owner to bring back, so it is at the table again; a seat whose token was cleared
+	// (leave and kick both clear it) has nobody to bring back and stays the chair it is —
+	// a bot's, if a bot took it. Ready is deliberately NOT touched: the shipped client has
+	// no ready control, so clearing it would build a lobby that can never start.
+	for i := range sess.Room.Seats {
+		rs := &sess.Room.Seats[i]
+		if rs.TokenHash == "" {
+			continue
+		}
+		rs.Left = false
+		rs.Kicked = false
+	}
+	// A rematch always deals a fresh game. A named seed is a fixture for tests and lessons,
+	// and re-dealing the identical game is not a rematch: clearing it here makes Start draw
+	// a random one (D-102 item 2).
+	sess.Pending.Seed = ""
+	// The reveal gate belonged to the last action of the finished game; a waiting room has
+	// no screen for it to hold.
 	sess.revealUntil = time.Time{}
-	sess.Seq++
-	sess.UpdatedAt = s.now()
-	// The idempotency cache belongs to the finished game: a stale action id must not
-	// answer from it, and a pinger is not a player.
-	sess.cache = map[string]cachedAction{}
-	sess.degraded = false
-	s.startReplay(sess)
-	s.enqueuePersistLocked(sess)
+	// The crown follows the table, not the seat number: if the host that finished the game is
+	// not present any more, the waiting room must not be held by a chair nobody is sitting in.
+	// /again does not stamp the caller's presence (unlike a poll or an action), so a host that
+	// has been silent past takeAfter hands the crown on, exactly as the stream tick would.
+	// The sequence advances exactly once: the seats, the seed to be drawn and the crown
+	// are different from what the client last saw, and /start checks expectedSeq against
+	// this. A crown move already bumped it, and a second bump here would make live.js
+	// read a two-step jump as a lost frame and repair for nothing.
+	if !s.electHostLocked(sess, now) {
+		sess.Seq++
+	}
+	sess.UpdatedAt = now
+	wait = s.persistConfirmedLocked(sess)
 	return nil
 }
 
@@ -883,23 +1023,85 @@ func (s *Store) PlayAgain(sess *Session, hostSeat, expectedSeq int) error {
 // (R-056).
 func (s *Store) ApplyFor(sess *Session, seat int, actionID string, expectedSeq int, act engine.Action) (int, []engine.Event, []byte, error) {
 	sess.mu.Lock()
-	defer sess.mu.Unlock()
+	seq, events, body, records, wait, err := s.applyForLocked(sess, seat, actionID, expectedSeq, act, true)
+	sess.mu.Unlock()
+	// The answer hands the acting seat the board it acts on next, so the snapshot is a confirmed
+	// write: enqueued under the lock above, waited for here with it released (D-99). A failed wait
+	// is propagated, so the handler answers without a board instead of promising one it could not
+	// make durable. Only a landed write marks the cached id safe to replay; a retry before that
+	// gets a retryable error, never the body of an unlanded move.
+	if err == nil && wait != nil {
+		err = wait.wait()
+		if actionID != "" {
+			if err == nil {
+				confirmCachedAction(sess, seatKey(seat, actionID), seq, wait)
+			} else {
+				failCachedAction(sess, seatKey(seat, actionID), seq, wait, err)
+			}
+		}
+	}
+	// The account writes happen outside the session lock: RecordStats rewrites accounts.json with an
+	// fsync, and a table must not wait on the disk to see its own move.
+	s.recordStats(sess, records)
+	if err != nil {
+		return seq, nil, nil, err
+	}
+	return seq, events, body, nil
+}
 
+// applyForBot is ApplyFor for a bot's own step, with the loop's identity as a second gate. expectedSeq
+// alone cannot refuse a step that took its projection *after* a hand-over, a re-deal or a delete: those
+// mutations bump the sequence, so the fresh projection carries the new one and matches.
+//
+// The identity is the pair the loop was armed with: its stop channel, and the epoch at the arm. The stop
+// channel catches a retired or superseded arm (StopSoloBot nils botStop; a new arm replaces it). The epoch
+// catches the gap between a mutation and that stop, where the arm is still current but the game is not.
+// Both are compared here, under the lock the write happens under, so a step cannot outrun either.
+func (s *Store) applyForBot(sess *Session, seat int, expectedSeq int, stop chan struct{}, act engine.Action) (int, []engine.Event, []byte, error) {
+	sess.mu.Lock()
+	if sess.deleted || stop == nil || sess.botStop != stop || sess.botArmEpoch != sess.botEpoch {
+		seq := sess.Seq
+		sess.mu.Unlock()
+		return seq, nil, nil, ErrStaleSeq
+	}
+	seq, events, body, records, _, err := s.applyForLocked(sess, seat, "", expectedSeq, act, false)
+	sess.mu.Unlock()
+	// The account writes happen outside the session lock, exactly as ApplyFor does them.
+	s.recordStats(sess, records)
+	return seq, events, body, err
+}
+
+// applyForLocked is ApplyFor with the session lock held. It returns the stat records to write after the
+// lock is released, and the wait for its snapshot when confirmed: a human action's answer carries the
+// board the client acts on next, so it waits for that snapshot outside the lock, while a bot's step
+// answers nobody and stays queued.
+func (s *Store) applyForLocked(sess *Session, seat int, actionID string, expectedSeq int, act engine.Action, confirmed bool) (int, []engine.Event, []byte, []statRecord, *writeWait, error) {
 	// The gates come before the cache: a retry must be refused for the reason the
 	// room is refusing now, not handed the answer it got before the host cancelled it.
 	// An idempotent answer that survives its round is a way to act on a dead table
 	// (F-10).
 	if sess.Room != nil && sess.Room.Cancelled {
-		return sess.Seq, nil, nil, ErrCancelled
+		return sess.Seq, nil, nil, nil, nil, ErrCancelled
 	}
-	if sess.Room != nil && sess.Room.Lobby {
-		return sess.Seq, nil, nil, ErrRoomStarted
+	// A rematch lobby shows the finished game, so there is a board on screen but no game to
+	// act in: the room refuses, which is a different answer from the engine's "the game is
+	// over" (D-102). A lobby that was never dealt refuses here too.
+	if sess.Room != nil && (sess.Room.Lobby || sess.Room.Rematch) {
+		return sess.Seq, nil, nil, nil, nil, ErrRoomStarted
 	}
 	key := ""
 	if actionID != "" {
 		key = seatKey(seat, actionID)
 		if cached, ok := sess.cache[key]; ok {
-			return cached.seq, cached.events, cached.body, nil
+			// The cache answers before the turn and sequence gates, so this is the only
+			// thing between an unlanded write and a 200 with a board.
+			if cached.write != nil && !cached.confirmed {
+				if cached.writeErr != nil {
+					return cached.seq, nil, nil, nil, nil, errActionSaveFailed
+				}
+				return cached.seq, nil, nil, nil, nil, errUnconfirmedAction
+			}
+			return cached.seq, cached.events, cached.body, nil, nil, nil
 		}
 	}
 	actor := sess.Game.ActiveSeat
@@ -907,40 +1109,59 @@ func (s *Store) ApplyFor(sess *Session, seat int, actionID string, expectedSeq i
 		actor = sess.Game.SeatChoice.By
 	}
 	if seat != actor {
-		return sess.Seq, nil, nil, ErrNotYourTurn
+		return sess.Seq, nil, nil, nil, nil, ErrNotYourTurn
 	}
 	if expectedSeq >= 0 && expectedSeq != sess.Seq {
-		return sess.Seq, nil, nil, ErrStaleSeq
+		return sess.Seq, nil, nil, nil, nil, ErrStaleSeq
 	}
 
 	rng := engine.NewRandAt(sess.Game.Seed, sess.Game.RGNDraws)
 	next, events, err := engine.Transition(sess.Game, act, rng)
 	if err != nil {
-		return sess.Seq, nil, nil, err
+		return sess.Seq, nil, nil, nil, nil, err
 	}
 	sess.Game = next
 	sess.Seq++
 	sess.UpdatedAt = s.now()
 	s.touchAt(sess, seat, sess.UpdatedAt)
+	records := s.recordFinishedRun(sess, next)
 	// Hold the bots for as long as this action's reveal plays. Every actor stamps it:
 	// a human play is news to the other seats exactly as a bot's play is.
-	sess.revealUntil = time.Time{}
-	if budget := revealBudget(events); budget > 0 {
-		sess.revealUntil = sess.UpdatedAt.Add(budget)
-	}
+	//
+	// It EXTENDS the current deadline, never shortens it. Humans are not gated, so the
+	// seat that just queued four panels can immediately take a zero-panel action (a
+	// yield, an end-payment, a Jester flip); clearing the deadline there let a bot act on
+	// top of panels the table had not finished. A shorter action cannot cancel an earlier,
+	// longer reveal.
+	sess.revealUntil = extendReveal(sess.revealUntil, sess.UpdatedAt, revealBudget(events, len(next.Players) == 1))
 
 	body, err := actionBody(sess.Seq, events)
 	if err != nil {
-		return sess.Seq, nil, nil, err
+		// The run is already marked counted and the records are already decided: returning nil here
+		// would lose a finished game for good, because a retry cannot regenerate it.
+		return sess.Seq, nil, nil, records, nil, err
 	}
-	if key != "" {
-		sess.remember(key, cachedAction{seq: sess.Seq, events: events, body: body})
-	}
-	// Committed in memory; persist then the replay step go to this session's writer
-	// in that order, with the lock released (F-29).
-	s.enqueuePersistLocked(sess)
+	// The step is queued before the snapshot, deliberately. 1.1.1 ordered it the other way
+	// ("a log line must never outlive the snapshot it belongs to"), which left the worse
+	// failure: the confirmed snapshot lands, the answer is released, and a crash before the
+	// step write loses one step of the record while the board is current. The queue is FIFO
+	// under sess.mu, so step-first means a confirmed snapshot implies the step is on disk.
+	// The cost is the other direction: if the snapshot write fails after the step landed, the
+	// log is one step ahead of the session file. The table then recovers from the log, which
+	// is the authoritative record, and the session is marked degraded either way.
 	s.enqueueStepLocked(sess, seat, act, sess.Game)
-	return sess.Seq, events, body, nil
+	var wait *writeWait
+	if confirmed {
+		wait = s.persistConfirmedLocked(sess)
+	} else {
+		s.enqueuePersistLocked(sess)
+	}
+	// The id remembers its write, not just its body. ApplyFor marks it confirmed
+	// only after the wait above succeeds; a failed wait leaves a replay retryable.
+	if key != "" {
+		sess.remember(key, cachedAction{seq: sess.Seq, events: events, body: body, write: wait})
+	}
+	return sess.Seq, events, body, records, wait, nil
 }
 
 // seatKey scopes an action id to its seat: two clients may pick the same id, and a
@@ -970,13 +1191,14 @@ func (s *Store) Rooms() []RoomListing {
 	now := s.now()
 	for _, sess := range sessions {
 		sess.mu.Lock()
-		// A cancelled table is not joinable and not watchable: it waits for the GC so
-		// its own seats can read why, but it must not stay in the listing. A finished
-		// table is no longer a table to join or watch, and a room with no write for an
-		// hour is abandoned: neither belongs on the front page.
+		// A finished table is no longer a table to join or watch, a room waiting for a rematch
+		// is a finished table, and a room with no write for an hour is abandoned: none belongs
+		// on the front page. The rematch term is explicit because a rematch lobby looks joinable
+		// — it has a seat book and it is not cancelled — while nobody may take a new chair in it.
+		rematch := sess.Room != nil && sess.Room.Rematch
 		finished := sess.Room != nil && !sess.Room.Lobby && (sess.Game.Phase == engine.Won || sess.Game.Phase == engine.Lost)
 		stale := now.Sub(sess.UpdatedAt) > roomIdleTTL
-		if sess.Room != nil && !sess.Room.Cancelled && !finished && !stale {
+		if sess.Room != nil && !sess.Room.Cancelled && !rematch && !finished && !stale {
 			entry := RoomListing{
 				Code:      sess.Room.Code,
 				Seats:     len(sess.Room.Seats),

@@ -1,0 +1,283 @@
+{
+  "version": 1,
+  "campaign": "playtest-3",
+  "model": "opencode-go/deepseek-v4.1-flash",
+  "phaseA": {
+    "agents": 4,
+    "assignments": [
+      {
+        "id": "agent1",
+        "deck": "official",
+        "humans": 1,
+        "bots": 2,
+        "viewport": "1440x900",
+        "options": "default rules, Bot fill ON",
+        "focus": "History copy, Settings round-trip, zoom sheets"
+      },
+      {
+        "id": "agent2",
+        "deck": "simple",
+        "humans": 1,
+        "bots": 1,
+        "viewport": "390x844",
+        "options": "default rules, Bot fill ON",
+        "focus": "phone action bar, peek strip, touch-sized controls"
+      },
+      {
+        "id": "agent3",
+        "deck": "8bit",
+        "humans": 1,
+        "bots": 3,
+        "viewport": "1920x1080",
+        "options": "Turn passes when a royal falls ON, Bot fill OFF",
+        "focus": "four-seat rail, rules copy, no auto bot fill"
+      },
+      {
+        "id": "agent4",
+        "deck": "official",
+        "humans": 1,
+        "bots": 2,
+        "viewport": "2560x1600",
+        "options": "default rules, Bot fill ON",
+        "focus": "stats in one line, larger piles, centred hand"
+      }
+    ],
+    "checks": [
+      {
+        "id": "A1",
+        "expected": "Menu shows Start Solo / Host MP / Join MP, Set seed under Start Solo, Room code beside it, 5 card sets with loaded art; no console errors.",
+        "visual": true
+      },
+      {
+        "id": "A2",
+        "expected": "Assigned deck picked; Host MP opens a lobby with a 5-char code, your seat, Add a bot, card set, Bot fill, rules line.",
+        "visual": true
+      },
+      {
+        "id": "A3",
+        "expected": "Assigned number of bots added; each row says bot; Start the game is enabled.",
+        "visual": true
+      },
+      {
+        "id": "A4",
+        "expected": "Dealt board shows the seat rail, royal with health and attack on ONE line (under the royal on a desk, beside it on a phone by design), tavern/discard/jesters, hand, action bar.",
+        "visual": true
+      },
+      {
+        "id": "A5",
+        "expected": "Hand size equals the room hand limit shown in the rail (7/6/5 by seat count), every card image loaded, hand group centred on the board within 4px.",
+        "visual": false
+      },
+      {
+        "id": "A6",
+        "expected": "A legal 1-3 card play is accepted: hand shrinks, health/damage updates, history gains the turn.",
+        "visual": true
+      },
+      {
+        "id": "A7",
+        "expected": "Bot actions are >=1.4s apart (record the gap when a bot turn has two or more actions; a single action still needs its seat bubble visible).",
+        "visual": true
+      },
+      {
+        "id": "A8",
+        "expected": "History opens with turns, seat names/dots, Copy writes the log, close returns focus.",
+        "visual": true
+      },
+      {
+        "id": "A9",
+        "expected": "Rules sheet opens, scrolls, closes by button and Escape, background does not scroll.",
+        "visual": false
+      },
+      {
+        "id": "A10",
+        "expected": "Settings card set/back/Joker/sound/animation changes apply and persist after reload; room theme still drives the board.",
+        "visual": false
+      },
+      {
+        "id": "A11",
+        "expected": "Credits sheet opens, names the deck sources, and closes.",
+        "visual": false
+      },
+      {
+        "id": "A12",
+        "expected": "Discard sheet count equals the pile badge and lists that many cards (Jesters included); the played sheet, opened right after a play, shows owner colours; the royal opens on every width; the tavern is face-down and not clickable by design; all close cleanly.",
+        "visual": true
+      },
+      {
+        "id": "A13",
+        "expected": "Menu shows the room code and Copy invite; Leave the table works; host-only controls only on the host.",
+        "visual": false
+      },
+      {
+        "id": "A14",
+        "expected": "At least two royals cleared or the run ends; end sheet buttons (Play again / Main menu / Leaderboard) work if shown.",
+        "visual": true
+      },
+      {
+        "id": "A15",
+        "expected": "No horizontal overflow at the assigned viewport; hand/action bar centred; no overlapping or clipped boxes.",
+        "visual": true
+      },
+      {
+        "id": "A16",
+        "expected": "No uncaught console exception and no unexpected 4xx/5xx.",
+        "visual": false
+      },
+      {
+        "id": "A17",
+        "expected": "Leaving the table returns to the menu with no stale seats or reconnect chip.",
+        "visual": false
+      }
+    ]
+  },
+  "phaseB": {
+    "agents": 4,
+    "checks": [
+      {
+        "id": "B1",
+        "expected": "All four join through the Join MP + Room code UI; lobby shows 4 human seats and the elected host has the crown.",
+        "visual": true
+      },
+      {
+        "id": "B2",
+        "expected": "Only the host sees Add a bot / Remove / card set / rules / Bot fill.",
+        "visual": false
+      },
+      {
+        "id": "B3",
+        "expected": "Game deals: every seat has a hand; banner and rail agree on the active seat.",
+        "visual": false
+      },
+      {
+        "id": "B4",
+        "expected": "One human round: each seat plays on its own turn; waiting seats select but cannot play; no out-of-order action.",
+        "visual": true
+      },
+      {
+        "id": "B5",
+        "expected": "If any seat becomes a bot, its actions are >=1.4s apart and its bubble is readable.",
+        "visual": false
+      },
+      {
+        "id": "B6",
+        "expected": "Crown handover host->agent2->host: the new host gets The table controls, the old host loses them and keeps playing.",
+        "visual": true
+      },
+      {
+        "id": "B7",
+        "expected": "After agent4 closes its tab, within ~75s the host sees the seat as bot and the bot takes its turn (Bot fill ON).",
+        "visual": true
+      },
+      {
+        "id": "B8",
+        "expected": "Agent4 reopens the same profile and reclaims the seat: human again, own hand, play continues.",
+        "visual": true
+      },
+      {
+        "id": "B9",
+        "expected": "Watch mode: no hand, action bar hidden, watch note present, cannot act, grey dot visible to the table.",
+        "visual": true
+      },
+      {
+        "id": "B10",
+        "expected": "Agent2 leaves mid-game; the seat is marked left/bot (a dealt table does not renumber); streams continue without reload; no orphan hand is visible to others; the leaving tab returns to a clean menu with no lobby/board residue.",
+        "visual": true
+      },
+      {
+        "id": "B11",
+        "expected": "Retired 0.9.5 (D-85): no #dots/#felt markup and no client cursor POST; the relay is server-only and inert.",
+        "visual": true
+      },
+      {
+        "id": "B12",
+        "expected": "History attribution: every line names the right seat, colours match the rail, no hand leakage.",
+        "visual": false
+      },
+      {
+        "id": "B13",
+        "expected": "A dropped stream shows the connection chip and recovers without duplicate actions.",
+        "visual": false
+      },
+      {
+        "id": "B14",
+        "expected": "Host closes the table; guests return to the menu (not a dead lobby), the open-tables list drops the room, and no stale seats or board remain.",
+        "visual": false
+      },
+      {
+        "id": "B15",
+        "expected": "No uncaught console exception and no unexpected 4xx/5xx in any of the four browsers.",
+        "visual": false
+      },
+      {
+        "id": "B16",
+        "expected": "End sheet: result and reason; Copy log works; host sees Download the log (non-empty JSONL) and Watch the replay (viewer opens); guests do not get a Play again button and see the waiting hint; Back to the table and leaving are clean.",
+        "visual": true
+      }
+    ]
+  },
+  "phaseC": {
+    "agents": 1,
+    "checks": [
+      {
+        "id": "C1",
+        "expected": "All 5 card sets render; every image loads; Settings preview matches the board.",
+        "visual": true
+      },
+      {
+        "id": "C2",
+        "expected": "Set seed -> fixed seed -> Start Solo: the board and the history never show the seed during play (the setup field and the state do); the end sheet shows it; a leaderboard entry is refused (403).",
+        "visual": false
+      },
+      {
+        "id": "C3",
+        "expected": "Random-seed run starts with no panel; if won, Leaderboard is offered and the entry appears.",
+        "visual": false
+      },
+      {
+        "id": "C4",
+        "expected": "Each Settings rule (soloJester, exactDamage, allowSoloYield, allowOverpayDiscard, chaos) is turned on in its own run and its effect is observed. exactDamage: beat a royal with damage exactly equal to its remaining health (the Play button shows the number); History reads 'defeated <royal> - exact', a 'recruit' line follows, and the tavern shows the royal on top. If no exact combination is on offer, do not attack: pay or yield and try next turn.",
+        "visual": false
+      },
+      {
+        "id": "C5",
+        "expected": "Card back and Joker overrides apply to the board and the zoom sheets; preview matches.",
+        "visual": true
+      },
+      {
+        "id": "C6",
+        "expected": "Select/deselect, illegal selection message, Jester flip, Yield when enabled, exact damage, overpay discard, shield/hearts/draw log lines.",
+        "visual": false
+      },
+      {
+        "id": "C7",
+        "expected": "Menu, History (+Copy), Rules, Leaderboard, Credits, Restart run, Main menu all open/close and leave a sane state.",
+        "visual": false
+      },
+      {
+        "id": "C8",
+        "expected": "Restart resets to turn 1; abandon returns to the menu and clears the saved session.",
+        "visual": false
+      },
+      {
+        "id": "C9",
+        "expected": "390x844 and 1440x900: no horizontal scroll, hand centred, action bar hugs its buttons, piles inside their boxes.",
+        "visual": true
+      },
+      {
+        "id": "C10",
+        "expected": "No uncaught exceptions, no unexpected 4xx/5xx, no failed image requests. Expected, not failures: the chosen-seed leaderboard refusal (403) and the resume fallback (404 /api/sessions/<id>) when the tab held a session the server no longer has (the client clears it and shows the menu). Name any other 4xx/5xx.",
+        "visual": false
+      },
+      {
+        "id": "C11",
+        "expected": "Solo end sheet: result/tier and seed (revealed or copied); History, Copy log, Download the log (non-empty JSONL with header and result), Watch the replay (viewer opens and steps); New run deals again from the sheet; Main menu then returns to the menu and clears the saved session; a chosen-seed run is refused by the leaderboard. Do New run before Main menu: New run is a sheet button, Main menu leaves the run.",
+        "visual": true
+      },
+      {
+        "id": "C12",
+        "expected": "Replay viewer: opens from the end sheet, shows the header and step count, Prev/Next and the range change the step, switching seats changes the hand, no console errors.",
+        "visual": true
+      }
+    ]
+  }
+}

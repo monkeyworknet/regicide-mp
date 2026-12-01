@@ -18,7 +18,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { Browser, sleep } from './browse.mjs';
+import { Browser, sleep } from './user-test/browse.mjs';
 
 const checks = [];
 const check = (name, ok, detail) => {
@@ -59,6 +59,7 @@ const server = spawn('./bin/regicide', ['-addr', `127.0.0.1:${port}`, '-data', d
 server.stderr.on('data', () => {});
 let host = null;
 let guest = null;
+let cover = null;
 
 const api = async (method, path, body, headers = {}) => {
   const res = await fetch(base + path, {
@@ -101,6 +102,22 @@ async function openSeat(profile, room, seat, token) {
   await browser.waitFor('document.querySelector("#board") && !document.querySelector("#board").hidden', 20000);
   return browser;
 }
+
+// armDownloadCapture reads the blob a Download click would save. A page reload clears
+// the hook, so a tab that reloads before a later Download must be armed again.
+const armDownloadCapture = (browser) => browser.eval(`(() => {
+  window.__download = null;
+  window.__opened = [];
+  const create = URL.createObjectURL.bind(URL);
+  URL.createObjectURL = (blob) => {
+    blob.text().then((text) => {
+      const lines = text.trim().split('\\n');
+      window.__download = { size: blob.size, lines: lines.length, first: lines[0].slice(0, 120), last: lines[lines.length - 1].slice(0, 160) };
+    }).catch(() => {});
+    return create(blob);
+  };
+  window.open = (url) => { window.__opened.push(String(url)); return null; };
+})()`);
 
 const clickText = (browser, selector, text) =>
   browser.eval(`(() => {
@@ -213,6 +230,7 @@ try {
   // ---- B16: the end sheet, forced loss ------------------------------------
   // Bot fill is off here: the sheet must not race a bot taking a chair (see makeRoom).
   const final = await makeRoom('official', { botFill: false });
+  const hostSeat = { 'X-Regicide-Seat': `0:${final.hostToken}` };
   host = await openSeat(join(profiles, 'host2'), final, 0, final.hostToken);
   guest = await openSeat(join(profiles, 'guest2'), final, 1, final.guestToken);
   // Drive both seats through cheap, losing turns: play one card, pay the smallest
@@ -222,7 +240,7 @@ try {
     browser.eval(`(() => {
       const s = window.__regicide.state();
       return { phase: s.phase, seat: s.activeSeat, lost: s.lost, confirm: !document.querySelector('#btn-confirm').disabled,
-               sheet: Boolean(document.querySelector('#overlay-root .overlay')) };
+               sheet: Boolean(document.querySelector('#overlay-root dialog')) };
     })()`);
   let ended = null;
   for (let step = 0; step < 40 && !ended; step += 1) {
@@ -261,7 +279,7 @@ try {
     await host.waitFor(`(() => {
       const s = window.__regicide.state();
       return s.phase !== ${JSON.stringify(st.phase)} || s.activeSeat !== ${st.seat}
-        || s.lost || Boolean(document.querySelector('#overlay-root .overlay'));
+        || s.lost || Boolean(document.querySelector('#overlay-root dialog'));
     })()`, 5000).catch(() => null);
   }
   if (!ended) ended = await phaseOf(host);
@@ -272,19 +290,19 @@ try {
     // The sheet waits for the reveal queue (royal news adds up to two panels per kill)
     // plus a beat and an 8 s guard. Under the gate's parallel lanes that can take
     // longer than the old 8 s wait, which is a harness timeout, not a missing sheet.
-    await host.waitFor('document.querySelector("#overlay-root .overlay")', 15000).catch(() => null);
-    await guest.waitFor('document.querySelector("#overlay-root .overlay")', 15000).catch(() => null);
+    await host.waitFor('document.querySelector("#overlay-root dialog")', 15000).catch(() => null);
+    await guest.waitFor('document.querySelector("#overlay-root dialog")', 15000).catch(() => null);
     ended = await phaseOf(host);
   }
   check('endsheet.opensOnLoss', Boolean(ended && (ended.sheet || ended.lost)), JSON.stringify(ended));
 
   const buttons = (browser) =>
     browser.eval(`(() => {
-      const sheet = document.querySelector('#overlay-root .overlay');
+      const sheet = document.querySelector('#overlay-root dialog');
       return sheet ? [...sheet.querySelectorAll('button')].map((b) => (b.textContent || '').trim()) : [];
     })()`).catch(() => []);
   const guestButtons = await buttons(guest);
-  const guestText = await guest.eval(`(document.querySelector('#overlay-root .overlay') || {}).innerText || ''`);
+  const guestText = await guest.eval(`(document.querySelector('#overlay-root dialog') || {}).innerText || ''`);
   const hostButtons = await buttons(host);
   check('endsheet.guestHasNoPlayAgain', guestButtons.length > 0 && !guestButtons.includes('Play again'), JSON.stringify(guestButtons));
   check('endsheet.guestWaitingHint', /Waiting for the host to deal again/.test(guestText), guestText.slice(0, 180));
@@ -300,7 +318,7 @@ try {
   // the table" is gone (Close does the same thing).
   const topLevel = (browser) =>
     browser.eval(`(() => {
-      const sheet = document.querySelector('#overlay-root .overlay');
+      const sheet = document.querySelector('#overlay-root dialog');
       if (!sheet) return [];
       return [...sheet.querySelectorAll('.sheet-actions > button, .sheet-actions > details > summary')]
         .map((n) => (n.textContent || '').trim());
@@ -331,7 +349,7 @@ try {
 
   const openLog = (browser) =>
     browser.eval(`(() => {
-      const d = document.querySelector('#overlay-root .overlay details.log-replay');
+      const d = document.querySelector('#overlay-root dialog details.log-replay');
       if (!d) return false;
       d.open = true;
       return true;
@@ -358,18 +376,18 @@ try {
   }
 
   // The guest's Copy log is local text, no credential needed.
-  await clickText(guest, '#overlay-root .overlay button', 'Copy log');
+  await clickText(guest, '#overlay-root dialog button', 'Copy log');
   await guest.waitFor(`/copied/i.test((document.querySelector('#log-strip') || {}).innerText || '')`, 4000);
   const copyToast = await guest.eval(`(document.querySelector('#log-strip') || {}).innerText || ''`);
   check('endsheet.copyLog', /copied/i.test(copyToast), copyToast);
 
   // Main menu is the way home 0.9.8 added. It frees the chair and shows the setup
   // screen; the sheet must be gone with it, not left on top of the menu.
-  await clickText(guest, '#overlay-root .overlay button', 'Main menu');
+  await clickText(guest, '#overlay-root dialog button', 'Main menu');
   // The leave call is a round trip: wait for the menu, not for a fixed beat.
   await guest.waitFor(`!document.querySelector('#setup').hidden && !location.search`, 10000);
   const home = await guest.eval(`({
-    sheet: Boolean(document.querySelector('#overlay-root .overlay')),
+    sheet: Boolean(document.querySelector('#overlay-root dialog')),
     setup: !document.querySelector('#setup').hidden,
     board: document.querySelector('#board').hidden,
     url: location.search,
@@ -380,21 +398,18 @@ try {
     JSON.stringify(home),
   );
 
+  // T2.1a: the covering tab below holds a GUEST credential, the seat the operator saw
+  // stranded behind a sheet. The guest just freed chair 1, so the host hands that chair
+  // to a new device; the returned token belongs to the guest, not to the host.
+  const handedSeat = await api('POST', `/api/rooms/${final.code}/seats/1/take`, undefined, hostSeat);
+  if (handedSeat.status !== 200 || !handedSeat.body || !handedSeat.body.token) {
+    throw new Error(`take the freed guest chair: ${handedSeat.status} ${JSON.stringify(handedSeat.body)}`);
+  }
+  const guestCoverToken = handedSeat.body.token;
+
   // Download: capture the blob the anchor would save and read it.
-  await host.eval(`(() => {
-    window.__download = null;
-    window.__opened = [];
-    const create = URL.createObjectURL.bind(URL);
-    URL.createObjectURL = (blob) => {
-      blob.text().then((text) => {
-        const lines = text.trim().split('\\n');
-        window.__download = { size: blob.size, lines: lines.length, first: lines[0].slice(0, 120), last: lines[lines.length - 1].slice(0, 160) };
-      }).catch(() => {});
-      return create(blob);
-    };
-    window.open = (url) => { window.__opened.push(String(url)); return null; };
-  })()`);
-  await clickText(host, '#overlay-root .overlay button', 'Download the log');
+  await armDownloadCapture(host);
+  await clickText(host, '#overlay-root dialog button', 'Download the log');
   await host.waitFor(`Boolean(window.__download)`, 10000);
   const download = await host.eval(`window.__download`);
   check(
@@ -402,25 +417,209 @@ try {
     Boolean(download && download.lines > 1 && /"kind":"header"/.test(download.first) && /"kind":"result"/.test(download.last)),
     JSON.stringify(download),
   );
-  await clickText(host, '#overlay-root .overlay button', 'Watch the replay');
+  await clickText(host, '#overlay-root dialog button', 'Watch the replay');
   await host.waitFor(`Array.isArray(window.__opened) && window.__opened.length > 0`, 10000);
   const opened = await host.eval(`window.__opened[0] || null`);
   check('endsheet.replayTicketOpens', Boolean(opened && /\/replay\?replay=[0-9a-f]+/.test(opened)), String(opened));
 
-  // Play again re-deals the same seats for the host only.
-  await clickText(host, '#overlay-root .overlay button', 'Play again');
+  // The tab that pressed nothing: a second tab holding the GUEST's chair credential (a
+  // "covering" tab — its own session) opens the finished room while the guest is on the
+  // menu, gets the result sheet like every other seat, and must lose it when the `again`
+  // frame arrives. This is the headline claim on the one path where no button in that tab
+  // can explain the change, and it is now the guest path the operator reported.
+  cover = await openSeat(join(profiles, 'cover'), final, 1, guestCoverToken);
+  await cover.waitFor('document.querySelector("#overlay-root dialog")', 20000);
+  const coverBefore = await cover.eval(`Boolean(document.querySelector('#overlay-root dialog'))`);
+  check('rematch.coveringTabHasTheSheet', coverBefore, `sheet=${coverBefore}`);
+  // The role is part of the claim: the old cover held the host's chair, so the sheet
+  // closing there did not exercise the guest at all.
+  const coverViewer = await cover.eval(`(() => { const s = window.__regicide.state(); return s ? s.viewerSeat : -1; })()`);
+  check('rematch.coveringTabIsTheGuest', coverViewer === 1, `viewerSeat=${coverViewer}`);
+
+  // Play again returns the table to a rematch lobby (T1.3 server, T2.1 client): the same
+  // seats, the finished game still readable, and the next deal is Start's. The guest was
+  // on the menu here (it proved the sheet's Main menu goes home), and the host handed its
+  // freed chair to a fresh guest credential: the rematch keeps the chair's number rather
+  // than renumbering the table (D-102 item 4). Take answers only the host's relay and
+  // publishes no frame, so the host's view is a step behind: reload it, as a player would,
+  // before /again pins the sequence the answer was asked from.
+  await host.reload();
+  await host.waitFor('document.querySelector("#overlay-root dialog")', 20000);
+  await armDownloadCapture(host);
+  await clickText(host, '#overlay-root dialog button', 'Play again');
+  await host.waitFor(`!document.querySelector('#overlay-root dialog')`, 10000);
+  const waiting = await api('GET', `/api/rooms/${final.code}`, undefined, hostSeat);
+  const waitingRoom = (waiting.body && waiting.body.room) || {};
+  const waitingState = (waiting.body && waiting.body.state) || {};
+  check(
+    'endsheet.playAgainWaitsInARematchLobby',
+    waitingRoom.rematch === true && waitingRoom.lobby === false
+      && (waitingState.phase === 'won' || waitingState.phase === 'lost'),
+    JSON.stringify({ rematch: waitingRoom.rematch, lobby: waitingRoom.lobby, phase: waitingState.phase }),
+  );
+  const seatNames = (waitingRoom.seats || []).map((s) => s.name);
+
+  // The lobby as a screen, read the way a player reads it: the code, the seat rows, the
+  // controls that exist. `lobby` is the waiting room's element and the rematch lobby
+  // draws into the same one, so "the lobby is up" is the same assertion for both.
+  const lobbyView = (browser) =>
+    browser.eval(`(() => {
+      const lobby = document.querySelector('#lobby');
+      const body = document.querySelector('#lobby-body');
+      const buttons = body ? [...body.querySelectorAll('button')].map((b) => (b.textContent || '').trim()) : [];
+      return {
+        lobby: Boolean(lobby && !lobby.hidden),
+        board: Boolean(document.querySelector('#board') && !document.querySelector('#board').hidden),
+        sheet: Boolean(document.querySelector('#overlay-root dialog')),
+        code: ((body && body.querySelector('.room-code')) || {}).textContent || '',
+        seats: body ? [...body.querySelectorAll('.lobby-seats .lobby-seat .seat-name')].map((n) => n.textContent) : [],
+        state: body ? [...body.querySelectorAll('.lobby-seats .lobby-seat .seat-state')].map((n) => n.textContent) : [],
+        text: (body || {}).innerText || '',
+        buttons,
+      };
+    })()`);
   await host.waitFor(`(() => {
-    const s = window.__regicide.state();
-    return s && s.turnNo === 1 && (s.hand || []).length > 0 && !document.querySelector('#overlay-root .overlay');
+    const lobby = document.querySelector('#lobby');
+    return Boolean(lobby && !lobby.hidden) && !document.querySelector('#overlay-root dialog');
   })()`, 10000);
-  const redealt = await host.eval(`(() => { const s = window.__regicide.state(); return { turn: s.turnNo, hand: (s.hand || []).length }; })()`);
-  check('endsheet.playAgainRedeals', redealt.turn === 1 && redealt.hand > 0, JSON.stringify(redealt));
+  const hostLobby = await lobbyView(host);
+  // The covering tab has no handler of its own: only the frame can have closed its sheet.
+  // The wait is not allowed to throw — a sheet that never closes has to show up as this
+  // named assertion failing, not as an exception that stops the script before Start.
+  await cover.waitFor(`!document.querySelector('#overlay-root dialog')`, 15000).catch(() => null);
+  const coverLobby = await lobbyView(cover);
+  check(
+    'rematch.sheetClosesOnTheAgainFrame',
+    !coverLobby.sheet && coverLobby.lobby && coverLobby.code === final.code && coverLobby.seats.length === 2,
+    JSON.stringify(coverLobby),
+  );
+  await cover.close();
+  cover = null;
+  check(
+    'rematch.hostSeesTheLobby',
+    hostLobby.lobby && !hostLobby.board && !hostLobby.sheet
+      && hostLobby.code === final.code && hostLobby.seats.length === 2
+      && seatNames.every((name) => hostLobby.seats.includes(name)),
+    JSON.stringify(hostLobby),
+  );
+  check('rematch.hostCanStart', hostLobby.buttons.includes('Start the game'), JSON.stringify(hostLobby.buttons));
+
+  // The guest comes back into its chair through the real link a player follows, now
+  // holding the credential the host handed the covering device.
+  await guest.eval(`localStorage.setItem(${JSON.stringify(`regicide.room.${final.code}`)}, JSON.stringify({ seat: 1, token: ${JSON.stringify(guestCoverToken)} }))`);
+  await guest.open(`${base}/?room=${final.code}`);
+  await guest.waitFor('document.querySelector("#lobby") && !document.querySelector("#lobby").hidden', 20000);
+  const guestLobby = await lobbyView(guest);
+  check('rematch.guestSheetIsGone', !guestLobby.sheet, JSON.stringify({ sheet: guestLobby.sheet }));
+  check(
+    'rematch.guestSeesTheSameLobby',
+    guestLobby.lobby && !guestLobby.board && guestLobby.code === hostLobby.code
+      && guestLobby.seats.length === 2
+      && seatNames.every((name) => guestLobby.seats.includes(name))
+      && /Waiting for the host to start a new game/.test(guestLobby.text),
+    JSON.stringify(guestLobby),
+  );
+  check(
+    'rematch.guestCannotStart',
+    !guestLobby.buttons.includes('Start the game') && !guestLobby.buttons.includes('Add a bot')
+      && !guestLobby.buttons.includes('Remove') && !guestLobby.buttons.includes('Bot'),
+    JSON.stringify(guestLobby.buttons),
+  );
+
+  // The finished game must still be downloadable from the lobby: the server rotates the
+  // log on Start, not on Play again (D-102 item 3), and the disclosure is how a player who
+  // reloaded reaches it. D-47 keeps the download and the viewer the host's.
+  const openLobbyLog = (browser) => browser.eval(`(() => {
+    const d = document.querySelector('#lobby details.log-replay');
+    if (!d) return false;
+    d.open = true;
+    return true;
+  })()`);
+  check('rematch.guestLogGroupIsTextOnly',
+    !guestLobby.buttons.includes('Download the log') && !guestLobby.buttons.includes('Watch the replay'),
+    JSON.stringify(guestLobby.buttons));
+
+  // T2.1a: a host can kick a guest in the rematch lobby. The guest's tab then draws the
+  // seat-lost screen into the same #lobby, without a lobby renderer to reset the heading.
+  // The stale "Play again?" was visible above "Your seat ... is gone"; assert the reset
+  // in the browser, where the screen actually renders.
+  const kicked = await api('DELETE', `/api/rooms/${final.code}/seats/1`, undefined, hostSeat);
+  check('rematch.hostCanKickTheGuestInTheLobby', kicked.status === 204, `${kicked.status} ${JSON.stringify(kicked.body)}`);
+  await guest.waitFor('Boolean(document.querySelector("#btn-take-chair"))', 15000);
+  const lostView = await guest.eval(`(() => ({
+    title: ((document.querySelector('#lobby .lobby-title') || {}).textContent || '').trim(),
+    lede: ((document.querySelector('#lobby .lede') || {}).textContent || '').trim(),
+    text: ((document.querySelector('#lobby-body') || {}).innerText || '').replace(/\\s+/g, ' ').slice(0, 200),
+  }))()`);
+  check('rematch.seatLostHeadingIsReset',
+    lostView.title === 'A table, waiting' && /Share the code/.test(lostView.lede)
+      && /seat|gone|removed/i.test(lostView.text),
+    JSON.stringify(lostView));
+  // Take the freed chair back so the rest of the flow deals to the same two seats.
+  await clickText(guest, '#lobby-body button', 'Take a free chair');
+  await guest.waitFor(`(() => {
+    const body = document.querySelector('#lobby-body');
+    return Boolean(body && !document.querySelector('#lobby').hidden)
+      && !document.querySelector('#btn-take-chair')
+      && /Waiting for the host to start a new game/.test(body.innerText);
+  })()`, 15000);
+  const rejoinedSeat = await guest.eval(`window.__regicide.state().viewerSeat`);
+  check('rematch.kickedGuestRejoinsBeforeStart', rejoinedSeat === 1, `viewerSeat=${rejoinedSeat}`);
+
+  await openLobbyLog(host);
+  await host.eval(`(() => { window.__download = null; window.__opened = []; })()`);
+  await clickText(host, '#lobby-body button', 'Download the log');
+  await host.waitFor(`Boolean(window.__download)`, 10000);
+  const lobbyDownload = await host.eval(`window.__download`);
+  check(
+    'rematch.logStillDownloadsFromTheLobby',
+    Boolean(lobbyDownload && lobbyDownload.lines > 1 && /"kind":"header"/.test(lobbyDownload.first)
+      && /"kind":"result"/.test(lobbyDownload.last)),
+    JSON.stringify(lobbyDownload),
+  );
+  await clickText(host, '#lobby-body button', 'Watch the replay');
+  await host.waitFor(`Array.isArray(window.__opened) && window.__opened.length > 0`, 10000);
+  const lobbyOpened = await host.eval(`window.__opened[0] || null`);
+  check('rematch.replayStillOpensFromTheLobby', Boolean(lobbyOpened && /\/replay\?replay=[0-9a-f]+/.test(lobbyOpened)), String(lobbyOpened));
+
+  // Start is the only deal: both tabs must end up on a fresh game, and the room must be
+  // out of the rematch state. turnNo/rematch alone also fit the finished game being
+  // re-shown, so capture its log length first and require the deal to change it.
+  const beforeStart = await host.eval(`(() => {
+    const s = window.__regicide.state();
+    return { log: (s.log || []).length, hand: (s.hand || []).map((c) => c.id) };
+  })()`);
+  check('rematch.finishedStateIsReadableBeforeStart', beforeStart.log > 0, JSON.stringify(beforeStart));
+  await clickText(host, '#lobby-body button', 'Start the game');
+  const freshDeal = `(() => {
+    const s = window.__regicide.state();
+    return Boolean(s) && s.turnNo === 1 && (s.hand || []).length > 0
+      && (s.log || []).length !== ${beforeStart.log};
+  })()`;
+  await host.waitFor(freshDeal, 15000);
+  await guest.waitFor(freshDeal, 15000);
+  const dealt = await api('GET', `/api/rooms/${final.code}`, undefined, hostSeat);
+  const dealtRoom = (dealt.body && dealt.body.room) || {};
+  check(
+    'rematch.startDealsToBothTabs',
+    dealtRoom.rematch !== true && dealtRoom.lobby !== true && (dealt.body.state || {}).turnNo === 1,
+    JSON.stringify({ rematch: dealtRoom.rematch, lobby: dealtRoom.lobby, turn: (dealt.body.state || {}).turnNo }),
+  );
+  await host.waitFor('!document.querySelector("#lobby") || document.querySelector("#lobby").hidden', 10000);
+  const redealt = await host.eval(`(() => {
+    const s = window.__regicide.state();
+    return { turn: s.turnNo, hand: (s.hand || []).length, log: (s.log || []).length, handIds: (s.hand || []).map((c) => c.id) };
+  })()`);
+  check('endsheet.playAgainRedeals',
+    redealt.turn === 1 && redealt.hand > 0 && redealt.log !== beforeStart.log
+      && (beforeStart.hand.length === 0 || redealt.handIds.join(',') !== beforeStart.hand.join(',')),
+    JSON.stringify({ turn: redealt.turn, hand: redealt.hand, beforeLog: beforeStart.log, afterLog: redealt.log }));
   check('endsheet.noConsoleExceptions', host.errors().filter((e) => e.kind === 'exception').length === 0, JSON.stringify(host.errors().slice(0, 3)));
   await api('DELETE', `/api/rooms/${final.code}`, undefined, { 'X-Regicide-Seat': `0:${final.hostToken}` }).catch(() => null);
 } catch (err) {
   check('disconnect.exception', false, String(err && err.stack ? err.stack : err).slice(0, 500));
 } finally {
-  for (const b of [guest, host]) if (b) await b.close().catch(() => {});
+  for (const b of [guest, host, cover]) if (b) await b.close().catch(() => {});
   server.kill();
   await sleep(300);
   rmSync(data, { recursive: true, force: true });

@@ -3,6 +3,7 @@ package bot
 import (
 	"fmt"
 	"math/rand"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -58,16 +59,20 @@ func TestObservationIsSeatScoped(t *testing.T) {
 // the rules do not offer. Zero substitutions across 200 seeded games is the assertion.
 func TestPoliciesOnlyChooseLegalActions(t *testing.T) {
 	policies := map[string]Policy{
-		"greedy": Greedy,
-		"random": Random(rand.New(rand.NewSource(7))),
+		"greedy":       Greedy,
+		"random":       Random(rand.New(rand.NewSource(7))),
+		"human-engine": HumanEngine(),
+		"human-bestof": HumanBestOf(),
 	}
 	for name, pol := range policies {
-		for i := 0; i < 200; i++ {
-			seed := "LEGAL-" + name + "-" + string(rune('A'+i%26)) + string(rune('A'+i/26))
-			if _, subs, err := PlayStrict(seed, 3, pol); err != nil {
-				t.Fatalf("%s seed %s: %v", name, seed, err)
-			} else if subs != 0 {
-				t.Fatalf("%s seed %s: %d actions were not legal", name, seed, subs)
+		for seats := 1; seats <= 4; seats++ {
+			for i := 0; i < 50; i++ {
+				seed := "LEGAL-" + name + "-" + strconv.Itoa(seats) + "-" + strconv.Itoa(i)
+				if _, subs, err := PlayStrict(seed, seats, pol); err != nil {
+					t.Fatalf("%s seats %d seed %s: %v", name, seats, seed, err)
+				} else if subs != 0 {
+					t.Fatalf("%s seats %d seed %s: %d actions were not legal", name, seats, seed, subs)
+				}
 			}
 		}
 	}
@@ -220,18 +225,17 @@ func TestNoGameRunsForever(t *testing.T) {
 func TestPersonasPlayLegalGames(t *testing.T) {
 	for name, policy := range Policies() {
 		t.Run(name, func(t *testing.T) {
-			res, subs, err := PlayStrict("PERSONA-"+name, 3, policy)
-			if err != nil {
-				t.Fatalf("play: %v", err)
-			}
-			if subs != 0 {
-				t.Errorf("%d illegal actions were substituted", subs)
-			}
-			if res.Steps == 0 {
-				t.Error("the game took no steps")
-			}
-			if !res.Won && res.LostFor == "" {
-				t.Error("the game neither won nor recorded a loss reason")
+			for seats := 1; seats <= 4; seats++ {
+				res, subs, err := PlayStrict("PERSONA-"+name+"-"+strconv.Itoa(seats), seats, policy)
+				if err != nil {
+					t.Fatalf("seats %d: play: %v", seats, err)
+				}
+				if subs != 0 {
+					t.Errorf("seats %d: %d illegal actions were substituted", seats, subs)
+				}
+				if res.Steps == 0 {
+					t.Errorf("seats %d: the game took no steps", seats)
+				}
 			}
 		})
 	}
@@ -302,6 +306,85 @@ func TestDefaultPolicyPlaysLegalGames(t *testing.T) {
 	}
 	if res.Steps == 0 {
 		t.Error("the game took no steps")
+	}
+}
+
+// TestDefaultPolicyIsLegalSolo pins the defect found on 2026-11-26. Solo window B opens
+// with the Jester flip whenever a Jester remains, even when the hand cannot cover the
+// attack; the only legal action there is FlipJester. greedyPayment answered EndPayment,
+// which the engine refuses when over-paying is disabled, and the bench silently
+// substituted a flip. Every policy was only ever tested at three seats, so nothing caught
+// it. This walks each seat count and asserts zero substitutions.
+func TestDefaultPolicyIsLegalSolo(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		seats int
+	}{
+		{"solo", 1}, {"duo", 2}, {"trio", 3}, {"table", 4},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			for i := 0; i < 60; i++ {
+				seed := tt.name + "-LEGAL-" + strconv.Itoa(i)
+				res, subs, err := PlayStrict(seed, tt.seats, DefaultPolicy())
+				if err != nil {
+					t.Fatalf("seed %s: %v", seed, err)
+				}
+				if subs != 0 {
+					t.Fatalf("seed %s: %d actions were not legal", seed, subs)
+				}
+				if res.Steps == 0 {
+					t.Fatalf("seed %s: the game took no steps", seed)
+				}
+			}
+		})
+	}
+}
+
+// TestPaymentFallbackFlipsRatherThanCloses: with no payment that can settle the bill and
+// a Jester still in hand, spending the Jester is the only move that can save the turn.
+func TestPaymentFallbackFlipsRatherThanCloses(t *testing.T) {
+	obs := Observation{
+		Phase:     engine.Step4Pre,
+		Hand:      []engine.Card{{ID: "2C", Rank: engine.Two, Suit: engine.Clubs}},
+		Required:  9,
+		FlipLegal: true,
+		Enemy:     engine.Card{ID: "JS", Rank: engine.Jack, Suit: engine.Spades},
+	}
+	act := greedyPayment(obs, DefaultWeights())
+	if _, ok := act.(engine.FlipJester); !ok {
+		t.Fatalf("want FlipJester, got %s", engine.ActionName(act))
+	}
+	// The same position with the Jester window closed must not invent EndPayment: the
+	// engine refuses it in a default game.
+	obs.FlipLegal = false
+	act = greedyPayment(obs, DefaultWeights())
+	if _, ok := act.(engine.EndPayment); ok {
+		t.Fatalf("want a payment attempt, got EndPayment")
+	}
+}
+
+// TestEndPaymentIsOnlyOfferedWhenLegal: over-paying is a rules switch, so the policy must
+// read the answer from the observation rather than assume it.
+func TestEndPaymentIsOnlyOfferedWhenLegal(t *testing.T) {
+	obs := Observation{
+		Phase:    engine.Step4Discard,
+		Hand:     []engine.Card{{ID: "2C", Rank: engine.Two, Suit: engine.Clubs}},
+		Required: 0,
+	}
+	for _, a := range legalFor(obs) {
+		if _, ok := a.(engine.EndPayment); ok {
+			t.Fatal("EndPayment offered while the rules do not allow it")
+		}
+	}
+	obs.EndPaymentLegal = true
+	found := false
+	for _, a := range legalFor(obs) {
+		if _, ok := a.(engine.EndPayment); ok {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("EndPayment not offered while the rules allow it")
 	}
 }
 
@@ -388,4 +471,112 @@ func cardDeck() []engine.Card {
 		}
 	}
 	return out
+}
+
+// TestTheShippedBotIsNotTheRetiredOne pins the 1.0.0 shape: one bot, it is the strong
+// profile, and the policy 0.9.x shipped is still constructible only so a bench claim about
+// "the old bot" stays comparable. Two policies in the tree, one reachable.
+//
+// It compares behaviour, not identity: two closures over the same weights are different
+// values, so a functional inequality on a fixed seed is the honest assertion.
+func TestTheShippedBotIsNotTheRetiredOne(t *testing.T) {
+	if _, ok := Policies()["human-engine"]; !ok {
+		t.Fatal("human-engine is no longer a bench policy: the retired bot must stay measurable")
+	}
+	if _, ok := Policies()["human-coop"]; !ok {
+		t.Fatal("human-coop is no longer a bench policy: the shipped bot must stay measurable by name")
+	}
+
+	shipped, retired := DefaultPolicy(), LegacyPolicy()
+	differed := 0
+	for i := 0; i < 20; i++ {
+		seed := "SHIPPED-VS-RETIRED-" + strconv.Itoa(i)
+		same, err := sameActions(seed, 3, shipped, retired)
+		if err != nil {
+			t.Fatalf("%s: %v", seed, err)
+		}
+		if !same {
+			differed++
+		}
+	}
+	if differed == 0 {
+		t.Fatal("the shipped bot and the retired bot played identically in 20 games: " +
+			"the retirement did not change what a table sees")
+	}
+}
+
+// sameActions reports whether two policies make every decision identically for seat 0 of
+// the same seed. A difference anywhere before the game ends is enough to tell them apart.
+func sameActions(seed string, seats int, a, b Policy) (bool, error) {
+	g := engine.NewGame(engine.SetupOptions{
+		Seed: seed, Theme: "simple", Rules: engine.DefaultRules(), NumPlayers: seats,
+	}, engine.NewSeededRand(seed))
+	for step := 0; step < 400; step++ {
+		if g.Phase == engine.Won || g.Phase == engine.Lost {
+			return true, nil
+		}
+		obs, ok := Observe(g, g.ActiveSeat)
+		if !ok {
+			return false, fmt.Errorf("no observation at step %d", step)
+		}
+		actA, actB := a(obs), b(obs)
+		if engine.ActionName(actA) != engine.ActionName(actB) || !sameActionCards(actA, actB) {
+			return false, nil
+		}
+		next, _, err := engine.Transition(g, actA, engine.NewRandAt(g.Seed, g.RGNDraws))
+		if err != nil {
+			return false, err
+		}
+		g = next
+	}
+	return true, nil
+}
+
+// sameActionCards compares the card payloads of two actions of the same kind.
+func sameActionCards(a, b engine.Action) bool {
+	ids := func(act engine.Action) string {
+		switch v := act.(type) {
+		case engine.Play:
+			return fmt.Sprint(v.CardIDs)
+		case engine.PayDamage:
+			return fmt.Sprint(v.IDs())
+		}
+		return ""
+	}
+	return ids(a) == ids(b)
+}
+
+// TestUnpayableSpendsTheWholeHand pins the sentinel on cheapestPayment's unpayable path.
+//
+// It is not an accident of the loop: HandDeep reads `len(rest) - payCards`, so reporting 0
+// cards for a line that cannot pay would reward the play that loses the game with the biggest
+// hand-depth score. "You spend everything" keeps the term monotone, and the payable flag is
+// what carries the loss.
+func TestUnpayableSpendsTheWholeHand(t *testing.T) {
+	w := DefaultWeights()
+	hand := []engine.Card{
+		engine.NewCard(engine.Two, engine.Clubs),
+		engine.NewCard(engine.Three, engine.Diamonds),
+	}
+	cost, cards, ok := cheapestPayment(hand, 20, w, engine.NoSuit, false)
+	if ok {
+		t.Fatalf("a hand worth 5 was reported as covering a bill of 20")
+	}
+	if cards != len(hand) {
+		t.Fatalf("payCards = %d, want %d: an unpayable line must spend the hand, not keep it", cards, len(hand))
+	}
+	if cost != 5 {
+		t.Fatalf("cost = %d, want 5 (the whole hand's value)", cost)
+	}
+	// And the payable case still reports the fewest cards, so the sentinel is only a sentinel.
+	cost, cards, ok = cheapestPayment(hand, 3, w, engine.NoSuit, false)
+	if !ok {
+		t.Fatal("a hand worth 5 was reported as unable to cover a bill of 3")
+	}
+	if cards != 1 {
+		t.Fatalf("payCards = %d, want 1: the 3♦ alone covers a bill of 3, so the sentinel is not leaking into the payable path", cards)
+	}
+	if cost <= 0 {
+		t.Fatalf("cost = %d, want a positive weighted cost", cost)
+	}
 }

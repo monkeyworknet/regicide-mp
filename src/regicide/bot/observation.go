@@ -28,6 +28,11 @@ type Observation struct {
 	Attack int // the royal's base attack
 	Damage int // damage already dealt to it this turn
 	Shield int // shield raised this turn
+	// RawShield is every spade banked against the royal, including the ones that do not
+	// apply yet because the royal is a spades enemy and still immune. Shield above is what
+	// actually reduces the attack. A search rebuilding the table needs the raw bank: the
+	// engine recomputes the effective value itself.
+	RawShield int
 	// Required is what this seat must pay in step 4, already net of shield.
 	Required int
 	Paid     int
@@ -46,6 +51,20 @@ type Observation struct {
 	// it to the tavern, so a discard full of diamonds makes hearts worth more.
 	Discard         int
 	DiscardDiamonds int
+	// DiscardCards is the whole public pile, and AttackCards is the row staged against the
+	// royal. A count is enough for judgement but not for reconstruction: a search that wants
+	// to rebuild the table from this seat's view needs to know which cards are already spent,
+	// or it will deal them a second time. Both piles are face up at a real table, so carrying
+	// them is not a privacy change.
+	DiscardCards []engine.Card
+	AttackCards  []engine.Card
+	// TurnNo is public, and it is the cheapest way to tell two otherwise identical positions
+	// apart when a search keys its samples.
+	TurnNo int
+	// Rules is the ruleset the table is playing. It is public — the lobby shows it — and a
+	// search that assumed the default rules would evaluate a chaos game, or a game with
+	// over-paying on, as if it were the standard one.
+	Rules engine.RuleOptions
 	// JestersLeft is how many Jester flips the table has left; a public resource.
 	JestersLeft int
 	// MaxHand is the seat's own hand limit.
@@ -58,15 +77,35 @@ type Observation struct {
 	// that, not the bot, so the observation carries the answer rather than a guess.
 	YieldLegal bool
 	FlipLegal  bool
+	// EndPaymentLegal is whether step 4 may be closed without paying further. It is
+	// legal only while over-paying is enabled, so a policy that assumed it could always
+	// stop would ask for an action the engine refuses (found in solo, 2026-11-26).
+	EndPaymentLegal bool
 	// LeastCard is true when the hand is down to its last card: spending it means
 	// relying on the draw, so the economy policy avoids it while it has a choice.
 	LeastCard bool
 
 	// HandCounts is every seat's hand size. It is public (D-44), so a bot may use it.
 	HandCounts []int
+	// Yielded is every seat's "yielded last turn" flag, which is public at a real table.
+	// It has to be here: a yield is legal only while some OTHER seat did not yield last
+	// turn (R-044), so a search that rebuilt the table without these flags offered a
+	// Yield the rules refuse in exactly the position where the whole table had yielded
+	// (review F1, 1.0.0).
+	Yielded []bool
 	// Choices is non-empty while a Jester is waiting to name the next seat: until that
 	// is answered nothing else is legal, which is exactly what the engine enforces.
 	Choices []int
+	// Log is the public event history. It is here for the determiniser alone: a recruit
+	// (an exact kill putting the royal on top of the tavern) is recorded as an event, and
+	// without the history a sampled castle can deal that royal a second time.
+	//
+	// It is COPIED, not aliased. Sharing the game's slice looked free, because an append
+	// only writes past the observation's length — but it made the observation's contents
+	// depend on what happened to the game afterwards, and that is not a property a policy
+	// input should have. A game is a few dozen events, so the copy is cheap; the 1,024-event
+	// worst case is a log the determiner now refuses anyway.
+	Log []engine.Event
 }
 
 // Observe turns a game into one seat's observation. It is the only constructor, so a
@@ -84,6 +123,7 @@ func Observe(g engine.Game, seat int) (Observation, bool) {
 		Attack:            g.EnemyAttack(),
 		Damage:            g.Damage,
 		Shield:            g.EffectiveShield(), // immune-spade points are banked, not paid
+		RawShield:         g.Shield,
 		Phase:             g.Phase,
 		Castle:            len(g.Castle),
 		Tavern:            len(g.Tavern),
@@ -92,6 +132,11 @@ func Observe(g engine.Game, seat int) (Observation, bool) {
 		MaxHand:           g.MaxHand,
 		LeastCard:         len(g.Players[seat].Hand) <= 1,
 		ImmunityCancelled: g.ImmunityCancelled,
+		TurnNo:            g.TurnNo,
+		Rules:             g.Rules,
+		DiscardCards:      append([]engine.Card(nil), g.Discard...),
+		AttackCards:       append([]engine.Card(nil), g.AttackArea...),
+		Log:               append([]engine.Event(nil), g.Log...),
 	}
 	for _, c := range g.Discard {
 		if c.Suit == engine.Diamonds {
@@ -117,8 +162,10 @@ func Observe(g engine.Game, seat int) (Observation, bool) {
 		}
 	}
 	obs.HandCounts = make([]int, len(g.Players))
+	obs.Yielded = make([]bool, len(g.Players))
 	for i := range g.Players {
 		obs.HandCounts[i] = len(g.Players[i].Hand)
+		obs.Yielded[i] = g.Players[i].YieldedLastTurn
 	}
 	if g.SeatChoice != nil {
 		obs.Choices = append([]int(nil), g.SeatChoice.Next...)
@@ -139,6 +186,8 @@ func Observe(g engine.Game, seat int) (Observation, bool) {
 			obs.YieldLegal = true
 		case engine.FlipJester:
 			obs.FlipLegal = true
+		case engine.EndPayment:
+			obs.EndPaymentLegal = true
 		}
 	}
 	return obs, true

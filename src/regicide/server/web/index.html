@@ -23,6 +23,8 @@
     <button type="button" class="ghost" id="btn-menu" hidden>Menu</button>
     <button type="button" class="ghost" id="btn-history">History</button>
     <button type="button" class="ghost" id="btn-rules">Rules</button>
+    <!-- Sign In on the menu, History in a run: one slot, two states (operator, 2026-11-27). -->
+    <button type="button" class="ghost btn-signin" id="btn-signin" hidden>Sign In</button>
   </nav>
 </header>
 
@@ -65,6 +67,14 @@
            written; the client never asked, so joining meant reading a code aloud. -->
       <div class="room-list" id="room-list" hidden></div>
       <div class="preview-host" id="menu-preview" aria-live="polite"></div>
+      <!-- Google's brand review requires the home page to link the policies, and a player should
+           be able to find them without opening a modal. Server-rendered on purpose: a script-built
+           footer is invisible to a crawler, and the crawler is the audience that matters here. -->
+      <p class="legal-links">
+        <a href="/privacy">Privacy</a>
+        <span aria-hidden="true">·</span>
+        <a href="/terms">Terms</a>
+      </p>
     </form>
   </section>
 
@@ -79,9 +89,16 @@
     <!-- The seat rail: who is at the table, crowned host, hand size against the
          limit. Filled by coop.js; empty in solo, where it hides itself. -->
     <ol class="seats" id="seats" hidden aria-label="Players"></ol>
-    <div id="turn-banner" class="turn-banner" hidden role="status" aria-live="polite"></div>
+    <!-- Who acts is board state, so the live region is not here: #table-announcer
+         speaks it once per change (A5.3). A role=status banner that is rewritten on
+         every render re-announces an unchanged line each time (Group 0 #6), which is
+         exactly what this element used to do. -->
+    <div id="turn-banner" class="turn-banner" hidden></div>
     <div id="cloth">
-    <div class="zone zone-enemy" aria-live="polite">
+    <!-- No aria-live on the enemy zone: every render rebuilds the royal and both
+         counters inside it, so the zone announced the whole block again on each one,
+         changed or not. The facts worth hearing come from #table-announcer. -->
+    <div class="zone zone-enemy">
       <div class="enemy-head">
         <span class="badge" id="castle-count">castle 0</span>
         <span class="badge" id="turn-count">turn 1</span>
@@ -143,6 +160,21 @@
     </div>
 
     <div class="zone zone-hand">
+      <!-- The lesson strip sits in normal flow above the hand rather than in its own grid
+           area: the board's areas are a closed list at four breakpoints, and an unassigned
+           child would be auto-placed into an implicit track (D-57). Hidden for every
+           ordinary game, so the board geometry the layout lane froze is untouched. -->
+      <div class="lesson-strip" id="lesson-strip" hidden>
+        <div class="lesson-head">
+          <span class="lesson-count" id="lesson-count"></span>
+          <!-- The step's cards, named: "5♠ 5♣". Three 5s in hand and a sentence that says
+               "two 5s" is how the first version made a player guess at its own instruction. -->
+          <span class="lesson-cards" id="lesson-cards"></span>
+          <button type="button" class="primary lesson-next" id="btn-lesson-next" hidden>Next</button>
+          <button type="button" class="ghost lesson-back" id="btn-lesson-back" hidden>Back to the lesson</button>
+        </div>
+        <p class="lesson-line" id="lesson-line"></p>
+      </div>
       <div class="hand" id="hand" role="listbox" aria-label="Your hand" aria-multiselectable="true"></div>
     </div>
 
@@ -153,7 +185,6 @@
       <button type="button" class="primary" id="btn-confirm" disabled>Play</button>
       <button type="button" class="ghost" id="btn-jester" hidden>Flip Jester</button>
       <button type="button" class="ghost" id="btn-yield" hidden>Yield</button>
-      <button type="button" class="ghost" id="btn-deselect" disabled title="Clear the cards you have selected">Deselect</button>
     </div>
   </section>
 </main>

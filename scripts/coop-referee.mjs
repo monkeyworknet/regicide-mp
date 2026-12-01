@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // Referee for a simulated co-op game: three real browsers sit in the three seats, a
 // fourth watches. It owns the room, injects each seat's token into that browser's
-// localStorage, and exposes the whole game as plain HTTP, one call per action:
+// localStorage, and exposes the whole game as plain HTTP so a player agent needs
+// nothing but curl:
 //
 //   GET  /state?seat=N        what that browser can see right now, as JSON
 //   GET  /facts?seat=N        the same, plus the visible DOM text (banner, hints)
@@ -12,8 +13,8 @@
 //   GET  /log                 every action the referee has performed
 //   GET  /stop                close the browsers
 //
-// It exists so an automated player can hold a real seat: one HTTP call per action,
-// no harness inside the page.
+// It was written to let AI agents play a real game through a real browser, and that
+// is still what it is for: an agent needs nothing but curl to sit in a seat.
 //
 //   node scripts/coop-referee.mjs --base http://127.0.0.1:8321 --seats 3 --port 8501
 //   curl -s "http://127.0.0.1:8501/facts?seat=0"

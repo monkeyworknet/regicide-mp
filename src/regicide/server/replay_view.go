@@ -73,6 +73,7 @@ func (s *Server) handleReplayView(w http.ResponseWriter, r *http.Request) {
 	// already walks every step, so the last one keeps its events at no extra cost.
 	var action map[string]any
 	var lastEvents []engine.Event
+	var priorLog []engine.Event // every event before the current step: handOffNotes needs the prefix, not one action
 	for i := 0; i < step; i++ {
 		act, err := engine.UnmarshalAction(rep.Steps[i].Action)
 		if err != nil {
@@ -89,6 +90,7 @@ func (s *Server) handleReplayView(w http.ResponseWriter, r *http.Request) {
 		}
 		game = next
 		action = replayActionView(rep.Steps[i].Seat, act)
+		priorLog = append(priorLog, lastEvents...)
 		lastEvents = events
 	}
 	// The viewer may look through any seat: it is the host's own analysis tool.
@@ -112,14 +114,15 @@ func (s *Server) handleReplayView(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"code":   rep.Header.Room,
-		"step":   step,
-		"steps":  len(rep.Steps),
-		"as":     as,
-		"state":  state,
-		"result": rep.Result,
-		"action": action,
-		"events": lastEvents,
+		"code":     rep.Header.Room,
+		"step":     step,
+		"steps":    len(rep.Steps),
+		"as":       as,
+		"state":    state,
+		"result":   rep.Result,
+		"action":   action,
+		"events":   lastEvents,
+		"priorLog": priorLog,
 		"header": map[string]any{
 			"theme": rep.Header.Theme, "seed": rep.Header.Seed,
 			"jokers":     rep.Header.Jokers,

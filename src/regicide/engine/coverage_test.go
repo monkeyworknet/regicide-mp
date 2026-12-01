@@ -213,25 +213,8 @@ func TestEndPaymentRejectedByDefaultAndWhenShort(t *testing.T) {
 	}
 }
 
-func TestYieldWhenUnaffordableLoses(t *testing.T) {
-	g := scenario(t, func(g *Game) {
-		g.Rules.AllowSoloYield = true
-		setEnemy(g, t, "KC") // attack 20
-		g.JestersLeft = 0
-		g.Players[0].Hand = cards(t, "2C")
-	})
-	g, evs := apply(t, g, Yield{})
-	if g.Phase != Lost || g.LostReason != LostCannotDefend {
-		t.Fatalf("phase = %s reason = %s, want lost/cannot_defend", g.Phase, g.LostReason)
-	}
-	if !containsEvent(evs, EvLose) {
-		t.Fatal("a lose event should be emitted")
-	}
-}
-
 func TestYieldIllegalAtZeroDamage(t *testing.T) {
 	g := scenario(t, func(g *Game) {
-		g.Rules.AllowSoloYield = true
 		setEnemy(g, t, "JC")
 		g.Shield = 20
 		g.Players[0].Hand = cards(t, "2C")

@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" role="img" aria-label="Jester's cap">
+  <!-- The account mark (ADR-016 item 6): three points, two bells, a silhouette. Drawn to read at 1em
+       beside a name in the hall. Three points and a band, so the shape says "cap" at 16px. -->
+  <g fill="#c9a227">
+    <!-- Three peaks: outer two lean to their bells, the middle one stands tallest. -->
+    <path d="M6.2 22 L4.6 9.4 L13.2 22 L16 5.6 L18.8 22 L27.4 9.4 L25.8 22 Z"/>
+    <!-- The band that ties the peaks together. -->
+    <rect x="5.6" y="21.2" width="20.8" height="4.6" rx="1.6"/>
+  </g>
+  <!-- Two bells, darker so the silhouette keeps its points at small sizes. -->
+  <g fill="#8a6d12">
+    <circle cx="4.6" cy="8.6" r="2.3"/>
+    <circle cx="27.4" cy="8.6" r="2.3"/>
+  </g>
+</svg>

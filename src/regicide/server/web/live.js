@@ -7,12 +7,24 @@
 // would leak it into logs and referrers, so the parser is 40 lines instead (D-49).
 //
 // The contract with the caller is small:
-//   onState(frame)     a state frame; frame.seq is the table's sequence
-//   onPresence(frame)  a presence frame; never a render, never app.state
-//   onStatus(status)   'live' | 'offline' | 'ended'
-//   repair()           called when a frame skips ahead, so the caller can resync
+//   onState(frame)        a state frame; frame.seq is the table's sequence
+//   onPresence(frame)     a presence frame; never a render, never app.state
+//   onStatus(status, info)
+//        'live'          a connection is open and has sent its headers
+//        'reconnecting'  the transport failed; the credential is kept and retried
+//        'offline'       the retry cap was spent; the credential is still kept
+//        'ended'         a server-authored verdict; info.outcome says which one
+//   repair()              called when a frame skips ahead, so the caller can resync
+//
+// Which failure is which is decided by transport.js, never here: a transport event
+// is not an authorisation decision (ADR-018 / D-102, T1.2).
+import { classifyTransport, TRANSIENT } from './transport.js';
 
 const BACKOFF = [1000, 2000, 4000, 8000, 15000];
+// How many consecutive attempts a failing connection gets before the chip is allowed
+// to say the table stopped answering. Bounded on purpose: a screen that retries for
+// ever is a screen that never tells the player, and the seat is kept either way.
+const MAX_RETRIES = 6;
 
 // parseFrames turns a byte stream into complete SSE events. It is incremental: one
 // network chunk can hold half a frame, and a frame can span chunks.
@@ -52,6 +64,19 @@ export function createFrameParser(onEvent) {
   };
 }
 
+// responseError reads the server's JSON `error` code off a refused connection. The
+// credential itself is only named in that body (room_api.go writes seat_required /
+// watch_required, stream.go writes seat_or_watch_required); without it a 401 from a
+// proxy is indistinguishable from a dead seat, so it is read as weather.
+async function responseError(res) {
+  try {
+    const body = await res.json();
+    return body && typeof body.error === 'string' ? body.error : '';
+  } catch {
+    return '';
+  }
+}
+
 // createLive keeps one stream open for as long as the tab is on the table.
 export function createLive({
   url,
@@ -62,6 +87,8 @@ export function createLive({
   repair,
   fetchImpl = null,
   signal = null,
+  backoff = BACKOFF,
+  maxRetries = MAX_RETRIES,
   // idleMs is how long a stream may be silent before it is declared offline. The
   // server sends a presence heartbeat every 60 ms, so silence is a dead stream, not a
   // quiet table. Without this a network drop froze the board with no chip: the fetch
@@ -75,12 +102,20 @@ export function createLive({
   let timer = 0;
   let lastSeq = 0;
   let watchdog = 0;
+  let softClosePending = false;
 
-  const status = (s) => onStatus && onStatus(s);
+  const status = (s, info) => onStatus && onStatus(s, info);
 
   function clearWatchdog() {
     if (watchdog) clearTimeout(watchdog);
     watchdog = 0;
+  }
+
+  // clearTimer drops the pending connection timer. A dropped stream must not leave
+  // one connect queued at 250 ms while the retry ladder queues another.
+  function clearTimer() {
+    if (timer) clearTimeout(timer);
+    timer = 0;
   }
 
   // armWatchdog restarts the silence timer. Every parsed frame (state, presence or
@@ -91,7 +126,8 @@ export function createLive({
     watchdog = setTimeout(() => {
       watchdog = 0;
       if (stopped) return;
-      status('offline');
+      // Silence is weather, not a verdict: keep the seat and try again.
+      status('reconnecting');
       try {
         controller.abort();
       } catch {
@@ -109,9 +145,9 @@ export function createLive({
   // headers, so lastSeq, the backoff and the caller's state all survive.
   function softClose() {
     if (stopped) return;
+    softClosePending = true;
     clearWatchdog();
-    if (timer) clearTimeout(timer);
-    timer = 0;
+    clearTimer();
     attempt = 0;
     try {
       controller.abort();
@@ -121,15 +157,46 @@ export function createLive({
     timer = setTimeout(connect, 250);
   }
 
+  // reconnectLater releases a dead connection and retries on the backoff ladder. It is
+  // the non-terminal answer to a bye: the seat, the token and the board are kept.
+  function reconnectLater() {
+    if (stopped) return;
+    clearWatchdog();
+    try {
+      controller.abort();
+    } catch {
+      /* already gone */
+    }
+    schedule();
+  }
+
   function schedule() {
     if (stopped) return;
-    const wait = BACKOFF[Math.min(attempt, BACKOFF.length - 1)];
+    // One timer by construction. A live stream arms the silence watchdog, and a
+    // failure while that watchdog is still pending used to leave its timer behind:
+    // the watchdog then fired into this queue, overwrote the id, and two connect()
+    // calls shared one controller — the stale one could not be stopped when the tab
+    // left. Clearing first makes every path replace the retry, never add to it.
+    clearTimer();
+    // The watchdog belongs to the connection that just ended, and silence only means
+    // something while a stream is meant to be live: left armed, it fired into the
+    // waiting retry, cleared that rung and queued another, so `attempt` was spent on
+    // a monitoring timer while the real reconnect was pushed a rung further out
+    // (T1.2c P2-1). A no-op when the watchdog itself called this.
+    clearWatchdog();
+    if (attempt >= maxRetries) {
+      stopped = true;
+      status('offline', { exhausted: true });
+      return;
+    }
+    const wait = backoff[Math.min(attempt, backoff.length - 1)];
     attempt += 1;
     timer = setTimeout(connect, wait);
   }
 
   async function connect() {
     if (stopped) return;
+    softClosePending = false;
     controller = new AbortController();
     const onAbort = () => controller.abort();
     if (signal) {
@@ -143,27 +210,30 @@ export function createLive({
         signal: controller.signal,
         cache: 'no-store',
       });
-      if (res.status === 401 || res.status === 403 || res.status === 404) {
-        // Terminal: the credential is gone (the seat was taken, the watch was switched
-        // off) or the room is. Reporting a dead credential as "offline" left the board
-        // frozen behind a chip that could never recover and never offered the
-        // lost-seat screen — the stream's version of the playtest-3 seat incident.
-        stopped = true;
-        status('ended');
-        return;
-      }
       if (!res.ok || !res.body) {
+        // A refused connection is graded, never assumed: a 401 body naming the
+        // credential that failed, or a 404, is a server verdict. Every other status —
+        // 403, 429, 5xx, an unlabelled 401 — is weather.
+        const error = res.ok ? '' : await responseError(res);
+        const outcome = classifyTransport({ status: res.status, error });
+        if (outcome !== TRANSIENT) {
+          stopped = true;
+          status('ended', { outcome, status: res.status, error });
+          return;
+        }
+        status('reconnecting', { status: res.status, error });
         schedule();
-        status('offline');
         return;
       }
-      attempt = 0;
       status('live');
       armWatchdog();
       const reader = res.body.getReader();
       const decoder = new TextDecoder();
       const feed = createFrameParser(({ id, event, data }) => {
         armWatchdog();
+        // Headers alone do not prove the table answered: an empty 200 stream that
+        // closes is a failed attempt. Only a state or presence frame clears the ladder.
+        if (event !== 'bye') attempt = 0;
         if (event === 'state') {
           const seq = Number(data.seq) || 0;
           // A jump means frames were missed: ask for a snapshot rather than apply a
@@ -175,16 +245,20 @@ export function createLive({
           onPresence && onPresence(data);
         } else if (event === 'bye') {
           const reason = (data && data.reason) || '';
-          // The server ends every stream after ten minutes and expects the client to
-          // come straight back ("reconnect"). Treating that as terminal forgot the
-          // seat, wiped its token and froze the board while the table played on: a
-          // twelve-royal game could never be finished.
-          if (reason === 'reconnect') {
-            softClose();
+          const outcome = classifyTransport({ reason });
+          if (outcome === TRANSIENT) {
+            // The server ends every stream after ten minutes and expects the client to
+            // come straight back ("reconnect"); a shutdown, or a reason a later server
+            // adds, is the same class of news. Treating any of them as terminal forgot
+            // the seat, wiped its token and froze the board while the table played on:
+            // a twelve-royal game could never be finished.
+            status('reconnecting', { reason });
+            if (reason === 'reconnect') softClose();
+            else reconnectLater();
             return;
           }
           stopped = true;
-          status(reason === 'shutdown' ? 'offline' : 'ended');
+          status('ended', { outcome, reason });
         }
       });
       for (;;) {
@@ -192,16 +266,19 @@ export function createLive({
         if (done) break;
         feed(decoder.decode(value, { stream: true }));
       }
-      // The server closes a stream every ten minutes on purpose; reconnect at once
-      // rather than after a backoff.
-      attempt = 0;
-      if (!stopped) {
-        status('offline');
-        timer = setTimeout(connect, 250);
+      // A connection that ended without a bye is a dropped connection, not a verdict.
+      // It goes through the same capped ladder as any other transient failure: a proxy
+      // accepting and closing streams without a bye used to retry at 4 Hz for ever,
+      // never reporting offline. The explicit 'reconnect' bye already queued its
+      // immediate, uncapped soft close; do not cancel that timer here.
+      if (!stopped && !softClosePending) {
+        status('reconnecting');
+        clearTimer();
+        schedule();
       }
     } catch (err) {
       if (stopped || (err && err.name === 'AbortError')) return;
-      status('offline');
+      status('reconnecting');
       schedule();
     }
   }
@@ -209,14 +286,14 @@ export function createLive({
   function stop() {
     stopped = true;
     clearWatchdog();
-    if (timer) clearTimeout(timer);
+    clearTimer();
     if (controller) controller.abort();
   }
 
   return {
     start() {
       // A second start() used to run a second reader on the same callbacks.
-      if (timer) clearTimeout(timer);
+      clearTimer();
       if (controller) {
         try {
           controller.abort();

@@ -8,13 +8,14 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"regicide/tutorial"
 	"sync"
 	"sync/atomic"
 	"time"
 )
 
 // Version is reported by /api/health. Bump on any deploy-visible change.
-const Version = "0.9.9"
+const Version = "1.1.2"
 
 // Options configures a Server.
 type Options struct {
@@ -30,6 +31,8 @@ type Options struct {
 	// Enable it only when a reverse proxy (cloudflared, nginx) sets that header:
 	// otherwise every client behind one shared address would share a bucket.
 	TrustProxy bool
+	// Auth is the sign-in configuration. The zero value disables accounts entirely.
+	Auth AuthConfig
 	// BotFillAfter overrides how long a silent seat waits before a bot takes its
 	// chair. Zero keeps the shipped minute. A browser check sets it short so the
 	// gate does not sleep through a real disconnect window.
@@ -42,6 +45,8 @@ type Server struct {
 	log           *log.Logger
 	mux           *http.ServeMux
 	store         *Store
+	tutorials     *tutorial.Registry
+	auth          *Auth
 	limits        *rateLimiter
 	once          sync.Once
 	sessionsTotal atomic.Int64
@@ -62,10 +67,32 @@ func New(opts Options) (*Server, error) {
 	if err != nil {
 		return nil, err
 	}
+	// A store built by New shares the configured logger: every write-path diagnostic
+	// is otherwise silent in the shipped binary, where nobody sets the field directly.
+	store.logf = opts.Logger.Printf
 	if opts.BotFillAfter > 0 {
 		store.botFill = opts.BotFillAfter
 	}
-	s := &Server{opts: opts, log: opts.Logger, mux: http.NewServeMux(), store: store, limits: store.limits}
+	// The lessons are embedded in the binary and validated here, at boot. A malformed
+	// lesson is a build defect: shipping one strands every new player at the step it
+	// breaks, and there is no runtime repair for that.
+	lessons, err := tutorial.Load()
+	if err != nil {
+		return nil, err
+	}
+	auth, err := NewAuth(opts.Auth, opts.DataDir, opts.Logger)
+	if err != nil {
+		return nil, err
+	}
+	if auth.Enabled() {
+		mode := "google"
+		if opts.Auth.Fake {
+			mode = "fake provider (staging)"
+		}
+		opts.Logger.Printf("sign-in enabled: %s, %d account(s) on file", mode, auth.Count())
+	}
+	store.auth = auth
+	s := &Server{opts: opts, log: opts.Logger, mux: http.NewServeMux(), store: store, tutorials: lessons, auth: auth, limits: store.limits}
 	s.routes()
 	return s, nil
 }
@@ -93,9 +120,15 @@ func securityHeaders(next http.Handler) http.Handler {
 		// Same-origin, not DENY: the layout harness frames the board (it needs a real
 		// viewport), and a page framing itself is not clickjacking.
 		h.Set("X-Frame-Options", "SAMEORIGIN")
+		// Cloudflare's edge injects its cookieless page-view beacon into HTML responses, and /privacy
+		// discloses it as the one script on the page that is not ours. A header of `script-src 'self'`
+		// blocked exactly that, so the disclosure was false and the beacon could never report (F14). The
+		// two origins are named explicitly, which keeps "nothing else from another origin" true: the
+		// in-page check (perf.noExternalRequests) still fails on any third origin.
 		h.Set("Content-Security-Policy",
 			"default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; "+
-				"script-src 'self'; connect-src 'self'; frame-ancestors 'self'; "+
+				"script-src 'self' https://static.cloudflareinsights.com; "+
+				"connect-src 'self' https://cloudflareinsights.com; frame-ancestors 'self'; "+
 				"base-uri 'self'; form-action 'self'")
 		next.ServeHTTP(w, r)
 	})
@@ -110,6 +143,16 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("/api/rooms", s.handleRooms)
 	s.mux.HandleFunc("/api/rooms/", s.handleRoomRoutes)
 	s.mux.HandleFunc("/api/leaderboard", s.handleLeaderboard)
+	// Sign-in (ADR-016). These routes are 404 on a host with no client configured, so a
+	// deployment without accounts is bit-for-bit what it was before.
+	s.mux.HandleFunc("/auth/google/start", allow(http.MethodGet)(s.handleAuthStart))
+	s.mux.HandleFunc("/auth/google/callback", allow(http.MethodGet)(s.handleAuthCallback))
+	s.mux.HandleFunc("/auth/signout", allow(http.MethodPost)(s.handleAuthSignOut))
+	s.mux.HandleFunc("/api/me", s.handleMe)
+	s.mux.HandleFunc("/api/account/stats", s.handleAccountStats)
+	// Lessons are embedded in the binary and public, like the health and leaderboard
+	// routes: nothing about them depends on who is asking.
+	s.mux.HandleFunc("/api/tutorials", allow(http.MethodGet)(s.handleTutorials))
 	// The replay viewer's data route is authenticated by its ticket, not by a seat.
 	s.mux.HandleFunc("/api/replay/", s.handleReplayView)
 	s.mux.Handle("/", s.staticHandler())

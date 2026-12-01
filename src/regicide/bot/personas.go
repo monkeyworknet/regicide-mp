@@ -242,14 +242,55 @@ func BaseWeights(name string) (Weights, bool) {
 		return humanBestOfWeights(), true
 	case "human-engine":
 		return humanEngineWeights(), true
+	case "human-coop":
+		return humanCoopWeights(), true
 	}
 	return Weights{}, false
 }
 
-// HumanEngine is the draw-engine line: a joint is a rhythm, not a card, so a diamond
-// that draws into the bill is worth more than its damage, and the suit powers resolve
-// at the play's total value. The weights below were tuned on the fixed CAPCHECK suite
-// and validated on three unseen 2,000-seed prefixes and at 2/3/4 seats.
+// humanCoopWeights is the co-op profile found by a coordinate sweep on the payment failure
+// mode (docs/PLAN-BOTS-1.0.md §P4b): the table does not lose to damage, it loses to a hand
+// that cannot pay, and the only cards that come back are diamond draws and hearts.
+//
+// The set grew over several sweeps: the draw weights first (HUMANCHECK +2.1 points,
+// LOOKPROBE +1.4 at three seats, on prefixes that took no part in the sweep), then shield and
+// spade timing, then the diamond terms, and finally KillHandoff. Each addition had to
+// replicate on a prefix it was not tuned on; docs/PLAN-BOTS-1.0.md §P4b records the order.
+func humanCoopWeights() Weights {
+	w := humanEngineWeights()
+	// Round 1 of the climb: cards drawn, and each drawn card as payment capacity.
+	w.DrawSelf = 5.968  // 3.73 * 1.6
+	w.DrawCover = 11.04 // 6 * 1.6
+	// Round 2: a shield is worth far more than the old weight said, because it removes from
+	// the bill without spending a card, and the bill is what kills a table. An early spade is
+	// worth slightly less than one held back, which is the same judgement from the other side.
+	w.Shield = 1.342     // 0.49 * 2.74
+	w.SpadeEarly = 1.476 // 0.62 * 2.38
+	// Round 3: an Animal Companion spent as payment is worth more than its one point, because
+	// an Ace is a combo waiting to happen and the policy was undervaluing it at the table.
+	w.PayAce = 5.175 // 4.5 * 1.15
+	// Round 4, and the biggest single step of the climb. Taking a kill cancels that royal's
+	// payment, which tempts every seat to finish it — including the seat with the emptiest
+	// hand, which then faces the next royal unable to pay. This charges a kill for leaving the
+	// killer thinner than a seat that could have finished instead. Proposed by a reviewer, and
+	// it replicated on five prefix/seat combinations where the weights alone had plateaued.
+	w.KillHandoff = 20
+	// Round 5, from a parallel experiment: a diamond kept in hand is worth something, and so is
+	// opening a diamond royal's blocked suit, because diamonds are the draw engine and the draw
+	// is what pays the next bill. Both were zero.
+	w.DiamondRest = 0.5
+	w.DiamondUnlock = 1.4
+	return w
+}
+
+// HumanEngine is the retired bot. It is the draw-engine line that 0.6–0.9 shipped: a
+// diamond that draws into the bill is worth more than its damage, and the suit powers
+// resolve at the play's total value. The weights below were tuned on the fixed CAPCHECK
+// suite and validated on three unseen 2,000-seed prefixes and at 2/3/4 seats.
+//
+// Since 1.0.0 it is DISABLED: no server path may construct it. It stays in
+// bot.Policies() so any claim about "the old bot" remains reproducible against the same
+// seeds, which is why Policies() and not a delete is the correct retirement.
 func humanEngineWeights() Weights {
 	w := humanBestOfWeights()
 	w.Shield = 0.49
@@ -273,14 +314,24 @@ func humanEngineWeights() Weights {
 
 func HumanEngine() Policy { return GreedyWith(humanEngineWeights()) }
 
-// DefaultPolicy is what a bot seat plays in a real room. It is the bench's best line,
-// not the old Greedy baseline: the fixed-seed suite is the reason to change it.
-func DefaultPolicy() Policy { return HumanEngine() }
+// LegacyPolicy is the bot 0.9.x played. Disabled: it exists to be measured against, not to
+// be seated. TestTheServerCannotConstructTheRetiredPolicy pins that the server never
+// returns it, by reading the server package's own sources.
+func LegacyPolicy() Policy { return HumanEngine() }
+
+// DefaultPolicy is what every bot seat plays. 1.0.0 ships one bot and no ladder, so this is
+// the only policy the server can construct: the co-op profile the King rung carried, which
+// measures 41.5 % at three seats against the retired policy's 26.8 % on the same prefixes.
+func DefaultPolicy() Policy { return GreedyWith(humanCoopWeights()) }
 
 // Policies is the comparison set the bench knows by name. Greedy is the baseline;
 // Random is the floor.
 func Policies() map[string]Policy {
 	return map[string]Policy{
+		// The search and its one-world ablation. Bench only since 1.0.0: they are here so a
+		// measurement tool can compare them with the shipped policy and the retired one.
+		"lookahead":      Lookahead(LookaheadConfig{Samples: 3, MaxSteps: 24}),
+		"lookahead1":     Lookahead(LookaheadConfig{Samples: 1, MaxSteps: 24}),
 		"greedy":         Greedy,
 		"cautious":       Cautious(),
 		"economist":      Economist(),
@@ -300,7 +351,10 @@ func Policies() map[string]Policy {
 		"human-plan":     HumanPlan(),
 		"human-bestof":   HumanBestOf(),
 		"human-engine":   HumanEngine(),
-		"human-tuned2":   HumanTuned2(),
-		"human-tuned3":   HumanTuned3(),
+		// The shipped policy, by its weight-set name. The legality matrix runs over this map,
+		// so without this entry the matrix would cover every policy except the one that ships.
+		"human-coop":   GreedyWith(humanCoopWeights()),
+		"human-tuned2": HumanTuned2(),
+		"human-tuned3": HumanTuned3(),
 	}
 }

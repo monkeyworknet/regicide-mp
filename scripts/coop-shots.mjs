@@ -26,7 +26,7 @@ const VIEWPORTS = [
   { name: '1024', width: 1024, height: 768 },
   { name: '1440', width: 1440, height: 900 },
   { name: '1920', width: 1920, height: 1080 },
-  // A reference laptop viewport. The table used to stay 1200px wide here, with the stats
+  // The operator's laptop. The table used to stay 1200px wide here, with the stats
   // stacked and the piles 818px from the royal (playtest 3, note 4).
   { name: '2560', width: 2560, height: 1600 },
 ];

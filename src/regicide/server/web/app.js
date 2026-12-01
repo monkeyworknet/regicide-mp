@@ -3,28 +3,41 @@
 // renders the sanitised state and posts actions.
 
 import { AudioManager } from './audio.js';
+import { EVENTS } from './audio-cues.js';
 import { cardElement, backCard, loadCardText, textFor, suitSymbol, suitIcon, rankLabel, isRoyalRank, isJesterId } from './cards.js';
+import { DEFAULT_LOCALE, SHIPPED_LOCALES, loadCatalogues, setLocale, t } from './i18n.js';
 import {
   loadThemes, themes, backs, jokers, themeInfo, backInfo, jokerInfo, jesterArt, artUrl, backUrl,
   themeJoker, themeJokers, jokerPairFor, resolveJokerId,
   registryDefaultTheme, registryDefaultBack,
 } from './themes.js';
-import { SUIT_POWERS, formatDuration, discardValueOf, paymentLeft, paySelectionValid, paySelectionAfter, attributeSeats, seatColour, seatBubbles, historyEntry, revealsFor, royalName } from './format.js';
-import { HEADLINES, LEDES, pickLine, resultHeading, defeatLine } from './voice.js';
+import { SUIT_POWERS, formatDuration, discardValueOf, paymentLeft, paySelectionValid, paySelectionAfter, statsRows, yieldIsForced, attributeSeats, seatColour, seatBubbles, historyEntry, historyRowParts, historySeat, handOffNotes, revealsFor, revealTiming, royalName, royalImmunityMark } from './format.js';
+import { headlines, ledes, pickLine, resultHeading, defeatLine, turnLine, boardNews } from './voice.js';
 import { endSheetModel } from './endsheet.js';
+import { inRematchLobby, rematchLobbyModel } from './rematch.js';
+import { ROOM_GONE, SEAT_LOST, TRANSIENT, classifyTransport } from './transport.js';
+import { cardsToOutline, stripView, focusSelector } from './tutorial.js';
 import {
   coop, adopt, seatHeader, host as hostRoom, join as joinRoom, watch as watchRoom, reclaim as reclaimSeat,
-  refresh as refreshRoom, setReady, startGame, setWatching, seatRail, lobbyBody, isHost, isSpectator,
+  refresh as refreshRoom, setReady, startGame, setWatching, seatRail, lobbyBody, rematchLobbyBody, isHost, isSpectator,
   startPolling, stopPolling, loadSeat, viewAs, play as playRoom, forgetSeat, forgetLostSeat, SEAT_COLOURS, invite, takeSeat, closeTable, playAgain, setBotSeat,
   startStreaming, stopStreaming, handOverHost, copyToClipboard,
   leaveTable, stopWatching, returnToOwnSeat, returnSeat, coveringSeat, kick as kickSeat, addBot, setRules, setBotFill, setTheme,
+  stateBehindNotice, STATE_BEHIND_NOTICE,
 } from './coop.js';
 
 const PREFS_KEY = 'regicide.prefs';
 const SESSION_KEY = 'regicide.sessionId';
 
 const DEFAULT_PREFS = {
+  // The language the UI speaks: one of the catalogues this build ships (i18n.js's
+  // SHIPPED_LOCALES), and English when a stored value names anything else. It is the one
+  // preference that decides what the other rows say, so it is read, not only painted.
+  lang: DEFAULT_LOCALE,
   theme: 'official',
+  // The table's colour everywhere in the app: 'cobalt' (D-93) or 'green' (the
+  // 1.0.0 shell). Cosmetic and per-browser, like the card set.
+  felt: 'cobalt',
   // Set once the player picks a set on purpose; a fresh phone then keeps its
   // readable default instead of being switched back to art that cannot be read.
   themeExplicit: false,
@@ -40,23 +53,56 @@ const DEFAULT_PREFS = {
   hints: true,
   sound: true,
   volume: 0.6,
+  // The playlist's position is the manager's session state, so `music` is only the
+  // switch - on by default, and only a manifest with tracks plays it. There is no
+  // `soundSet` preference: the build ships one set (D-111), so the manager boots on the
+  // manifest's own defaultSet and there is nothing to choose or to fall back from.
+  music: true,
   // Rule options apply to the next run (a game's rules are frozen once it starts).
-  rules: { soloJester: true, exactDamage: true, allowSoloYield: false, allowOverpayDiscard: false, chaos: false },
+  rules: { soloJester: true, exactDamage: true, allowOverpayDiscard: false, chaos: false },
   // In a room, whose art this tab draws: the table's dealt set, or the player's own.
   // Cosmetic only; the server and the other seats never see it (D-87).
   tableDeck: 'table',
 };
+
+// The lesson this tab is playing, if any (see tutorial.js). Kept beside `app` rather than
+// inside it because it is not game state: it is the script the game is being compared to.
+// The lesson this tab is playing, if any. It is a RENDERER of the server's progress: the
+// step index is judged server-side against the action the engine accepted (api.go
+// noteLesson), so a reload, a second tab and a restart all agree with the board. The one
+// piece of local state is what "Show me" is currently pointing at.
+const lesson = {
+  // The server's payload: {id, title, steps, step, left}. Null for every ordinary game.
+  info: null,
+  outline: [],
+  // botWatch is the poll that lets a player actually watch the bot finish the run.
+};
+const botWatch = { timer: 0 };
 
 const app = {
   prefs: { ...DEFAULT_PREFS },
   audio: new AudioManager(),
   sessionId: null,
   seq: 0,
+  // stateBehind is the server's word that this solo game's saved copy is behind. The room
+  // half lives on coop.stateBehind; a solo game has no seat, so it needs its own slot.
+  stateBehind: false,
   state: null,
   selected: new Set(),
+  // seatShown is the seat the current selection belongs to. A selection is a set of card
+  // ids from ONE hand, so covering another seat (or returning to your own) has to drop it:
+  // the deselect count was stale and the play button could offer a card the hand you are
+  // looking at does not hold.
+  seatShown: -2,
+  // primary is what the main button does: 'action' plays, 'menu' is the way out of a finished game.
+  primary: 'action',
   busy: false,
   lastEvents: [],
   firstRender: true,
+  // boardSaid is the facts the live region last announced (A5.3). A render diffs
+  // against it, so the region speaks once per change and never on a repeated frame;
+  // null means "no board announced yet", which is what a fresh deal starts from.
+  boardSaid: null,
 };
 
 // ---------------------------------------------------------------- utilities
@@ -83,6 +129,14 @@ function newActionId() {
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 
+// The manifest's root menu block is the playlist: it belongs to the document rather than
+// to a set, so one set is enough to play it. No tracks is silence, not a gap
+// (AudioManager.menu() reads the same block).
+function menuHasTracks() {
+  const tracks = app.audio.manifest?.menu?.tracks;
+  return Array.isArray(tracks) && tracks.length > 0;
+}
+
 function loadPrefs() {
   try {
     const raw = localStorage.getItem(PREFS_KEY);
@@ -91,6 +145,21 @@ function loadPrefs() {
     /* ignore */
   }
   app.prefs.rules = { ...DEFAULT_PREFS.rules, ...(app.prefs.rules || {}) };
+  // Drop rule keys the server no longer accepts (e.g. legacy allowSoloYield).
+  for (const k of Object.keys(app.prefs.rules)) if (!(k in DEFAULT_PREFS.rules)) delete app.prefs.rules[k];
+  // A save from before D-93 has no felt, and an unknown value must not paint an
+  // unpainted table: anything that is not the green shell is cobalt.
+  if (app.prefs.felt !== 'green') app.prefs.felt = 'cobalt';
+  // The language is validated against the catalogues this build really ships, the way the
+  // felt is validated against the two shells: an id from another build's save (or a
+  // hand-edited one) falls back to English, because setLocale() refuses an id it has no
+  // catalogue for and would leave the page reading in whatever it started with.
+  if (!SHIPPED_LOCALES.includes(app.prefs.lang)) app.prefs.lang = DEFAULT_LOCALE;
+  // 1.1.1 stored a sound set (`classic` or `refresh`). There is one set now and nothing
+  // reads the key, so drop it: a key spread over DEFAULT_PREFS would otherwise be
+  // re-persisted by every Save forever (the pointer-dot rule, D-85).
+  delete app.prefs.soundSet;
+  if (typeof app.prefs.music !== 'boolean') app.prefs.music = DEFAULT_PREFS.music;
   // The 0.9.x phone fallback to Simple is gone: Official is the default everywhere.
   // Drop the bookkeeping keys an older save may still carry.
   delete app.prefs.themeAuto;
@@ -163,8 +232,22 @@ function renderThemeNote() {
   note.append(swap);
 }
 
+// applyLanguage is the whole of what a language does to the document: the runtime's active
+// catalogue (so t() answers in it) and `lang` on <html>, which is what a screen reader and
+// the hyphenation rules read. It deliberately does not write the preference - the Settings
+// row and the cancel restore each decide what the pref is, and a call made before
+// loadCatalogues() must not overwrite a stored choice with the id setLocale() refused.
+function applyLanguage(id) {
+  document.documentElement.lang = setLocale(id);
+}
+
 function applyPrefs() {
   document.body.dataset.theme = app.prefs.theme;
+  document.body.dataset.felt = app.prefs.felt;
+  // The active catalogue is painted here with the rest of the prefs. boot() fetches the
+  // catalogues before the first applyPrefs(), because setLocale() only switches to a
+  // catalogue it already has; a refused id leaves the document on English.
+  applyLanguage(app.prefs.lang);
   if ($('#theme-choices')) renderThemeChoices();
   document.body.classList.toggle('anim-off', app.prefs.animations === 'off');
   document.body.classList.toggle('anim-fast', app.prefs.animations === 'fast');
@@ -188,10 +271,10 @@ async function api(path, options = {}) {
 
 // ---------------------------------------------------------------- session
 
-async function createGame({ seed = '', theme = app.prefs.theme, rules = undefined } = {}) {
+async function createGame({ seed = '', theme = app.prefs.theme, rules = undefined, tutorial = '' } = {}) {
   const { body } = await api('/api/sessions', {
     method: 'POST',
-    body: JSON.stringify({ seed, theme, rules: rules || app.prefs.rules, jokers: app.prefs.jokers, jokersCustom: app.prefs.jokersPicked }),
+    body: JSON.stringify({ seed, theme, rules: rules || app.prefs.rules, jokers: app.prefs.jokers, jokersCustom: app.prefs.jokersPicked, tutorial }),
   });
   adoptSession(body);
   return body;
@@ -239,12 +322,22 @@ function adoptSession(body) {
   // Every path that loads a run goes through here, so the per-game result
   // heading is cleared here rather than in each caller.
   endTitle = null;
+  // The script follows the session, not the click: a reload mid-lesson restores the strip
+  // from the server's payload (the lesson id is persisted on the session).
+  adoptLesson(body.tutorial || null);
   app.sessionId = body.sessionId;
   app.seq = body.seq;
   app.state = body.state;
+  app.stateBehind = Boolean(body.stateBehind);
   app.selected.clear();
   app.lastEvents = [];
+  // A new deal (new run, restart, rematch) ends whatever the previous result sheet was
+  // playing; the sheet's own exit also stops it, but a re-deal can arrive without one.
+  app.audio.stopEndStinger();
   app.firstRender = false;
+  // A new deal is a new board: the first frame of one announces nothing, and the last
+  // deal's facts must not be diffed against it (A5.3).
+  app.boardSaid = null;
   // A new deal (or a restart) starts a new story: a solo royal panel from the last
   // one must not drain over it.
   clearTableReveals();
@@ -280,7 +373,14 @@ async function act(action) {
       // the action bar labelled for a discard the click cannot perform.
       app.seq = body.seq ?? app.seq;
       app.state = body.state;
+      app.stateBehind = Boolean(body.stateBehind);
       app.selected.clear();
+      // A stale tab learned where the board is; it must learn where the script is too, or the
+      // next correct move from this tab would be judged off-script.
+      if (body.tutorial || lesson.info) adoptLesson(body.tutorial || null);
+      // No script, no bot: clear the banner and the poll with it. Another tab can finish or re-deal the
+      // lesson, and this tab must not keep promising a bot it is not watching.
+      if (!body.tutorial) resetBotSeat();
       toast('Synchronised with the server');
       render();
       return null;
@@ -288,7 +388,14 @@ async function act(action) {
     if (!body) return null;
     app.seq = body.seq;
     app.state = body.state;
+    app.stateBehind = Boolean(body.stateBehind);
     app.selected.clear();
+    // The server judged this action against the lesson, so the strip follows its answer:
+    // adopting the payload here is what makes the script and the board agree after every move.
+    if (body.tutorial || lesson.info) adoptLesson(body.tutorial || null);
+    // No script, no bot: clear the banner and the poll with it. Another tab can finish or re-deal the
+    // lesson, and this tab must not keep promising a bot it is not watching.
+    if (!body.tutorial) resetBotSeat();
     animateEvents(body.events || []);
     render();
     return body;
@@ -332,10 +439,23 @@ async function actRoom(action) {
       render();
       return null;
     }
-    if (err.status === 401) {
-      // The seat died: the host took it back, or the room was reset. Drop it and go
-      // back to the lobby rather than leave a board that cannot act.
+    const outcome = classifyTransport({ status: err.status, error: err.body && err.body.error });
+    if (outcome === SEAT_LOST) {
+      // The credential is the thing the server refused, and only a body that names it
+      // says so: a bare 401 from a proxy is weather, and the same rule the stream and
+      // the poller use decides it here. Drop the seat and go back to the lobby rather
+      // than leave a board that cannot act.
       loseRoomSeat();
+      return null;
+    }
+    if (outcome === TRANSIENT) {
+      // Weather keeps the seat (T1.2) but says nothing about this board: the action did
+      // not land, and a toast was the whole answer, so a body-less 401 left a board that
+      // could not act and failed identically on every tap. Hand it to the chip's existing
+      // retry route — "The table stopped answering." with the one tap that restarts
+      // updates — instead of a toast that only names the failed move.
+      coop.status = 'offline';
+      renderConnChip();
       return null;
     }
     toast(err.message || 'That move was not allowed');
@@ -346,11 +466,16 @@ async function actRoom(action) {
   }
 }
 
-// clearRoom forgets the table entirely: identity, board and transport. The mode flag
+// clearRoom returns the tab to the menu: identity, board and transport. The mode flag
 // (coop.code) goes last, because everything above keys off it.
-function clearRoom() {
+//
+// outcome is the transport table's verdict (T1.2), and it decides one thing: whether
+// the stored credential goes with the room. Only a server-authored SEAT_LOST or
+// ROOM_GONE may forget it; a dropped connection must reach the menu with the token
+// still in storage, so a transport failure can never cost a player their chair.
+function clearRoom(outcome) {
   stopUpdates();
-  forgetSeat(coop.code);
+  if (outcome === SEAT_LOST || outcome === ROOM_GONE) forgetSeat(coop.code);
   coop.code = '';
   coop.seat = -1;
   coop.token = '';
@@ -361,8 +486,13 @@ function clearRoom() {
   coop.lobby = true;
   coop.seq = 0;
   coop.status = '';
+  coop.stateBehind = false;
   coop.presence = null;
+  hideConnChip();
+  hideStateBehindNotice();
   app.state = null;
+  // The region's facts belong to the table being left (A5.3).
+  app.boardSaid = null;
   app.selected.clear();
   // A solo run after a table is solo: the co-op classes decided layout, the tavern
   // count and the action-bar gate, and nothing else removed them.
@@ -483,6 +613,9 @@ function loseRoomSeat(reason) {
 function seatLostScreen(reason, own) {
   const body = $('#lobby-body');
   if (!body) return;
+  // This screen draws into #lobby without going through a lobby renderer, so it owns
+  // the heading too: after a kick in a rematch lobby it used to inherit "Play again?".
+  setLobbyHeading(WAITING_TITLE, WAITING_LEDE);
   const note = el('p', { class: 'lobby-note' }, reason);
   const hint = el('p', { class: 'lobby-note', id: 'seat-lost-hint' }, '');
   hint.hidden = true;
@@ -496,6 +629,19 @@ function seatLostScreen(reason, own) {
       try {
         await returnToOwnSeat();
       } catch (err) {
+        // A failed tap must not take the one route back away: the action was left
+        // disabled, so a network blip stranded the screen until the menu.
+        action.disabled = false;
+        // returnToOwnSeat() drops the record when the server disowns the chair, and a
+        // button with no record behind it can never work again — while this screen,
+        // drawn for a covered chair, offers no free chair either. That was a dead end
+        // when the covered chair had been rejected and this tab's own chair had since
+        // died (T1.2c P2-3). With the record spent, draw the lost-seat screen instead,
+        // whose "Take a free chair" tap still works.
+        if (!returnSeat()) {
+          loseRoomSeat(`Your own seat at table ${coop.code} is gone too.`);
+          return;
+        }
         hint.hidden = false;
         hint.textContent = err.message || 'That seat is no longer yours either.';
         return;
@@ -551,6 +697,8 @@ let endTitle = null;
 
 async function restartGame() {
   if (!app.sessionId) return;
+  // A restart is a new deal and the server stops any lesson bot with it; the banner must go too.
+  resetBotSeat();
   const { body } = await api(`/api/sessions/${app.sessionId}/restart`, {
     method: 'POST',
     body: JSON.stringify({ theme: app.prefs.theme, rules: app.prefs.rules, jokers: app.prefs.jokers, jokersCustom: app.prefs.jokersPicked }),
@@ -623,8 +771,8 @@ function renderMenuPreview() {
 function rollMenuCopy() {
   const headline = $('#setup h1');
   const lede = $('#setup .lede');
-  if (headline) headline.textContent = pickLine(HEADLINES);
-  if (lede) lede.textContent = pickLine(LEDES);
+  if (headline) headline.textContent = pickLine(headlines());
+  if (lede) lede.textContent = pickLine(ledes());
 }
 
 // loadRoomList fills the open-tables list on the setup screen (D-39). A lobby is
@@ -644,13 +792,12 @@ async function loadRoomList() {
     rooms = [];
   }
   // Oldest-looking leftovers are not worth a row; the store garbage-collects anyway.
-  const open = rooms.filter((r) => r && r.code);
+  const open = rooms.filter((r) => r && r.code).toSorted((a, b) => Number(b.lobby === true) - Number(a.lobby === true) || String(a.code).localeCompare(String(b.code)));
   if (open.length === 0) {
     host.hidden = true;
     host.replaceChildren();
     return;
   }
-  open.sort((a, b) => Number(b.lobby === true) - Number(a.lobby === true) || String(a.code).localeCompare(String(b.code)));
   host.hidden = false;
   host.replaceChildren(el('p', { class: 'room-list-title', text: 'Tables on this server' }));
   for (const room of open.slice(0, 8)) {
@@ -695,9 +842,19 @@ function showMenuButton() {
   if (menu) menu.hidden = window.matchMedia('(max-width: 559px)').matches;
 }
 
+// screenOwnsMusic is D-109's screen rule kept as one fact: the menu playlist belongs to
+// the home screen and the pre-deal waiting room, never to a board. The three painters that
+// already decide this set it here, so Settings can start the playlist "where a screen
+// would" without re-deriving the rule from #setup/#lobby visibility - a lost-seat lobby
+// and a rematch lobby look like a waiting room, and audio.musicWanted is false whenever the
+// preference is off, which is the very case the Music row exists to turn on.
+let screenOwnsMusic = false;
+
 function showSetup({ keepSeed = false } = {}) {
   rollMenuCopy();
   loadRoomList();
+  // The menu is not the end sheet: a result track must not follow the player home.
+  app.audio.stopEndStinger();
   const seedInput = $('#seed-input');
   if (seedInput && !keepSeed) seedInput.value = '';
   $('#setup').hidden = false;
@@ -705,10 +862,18 @@ function showSetup({ keepSeed = false } = {}) {
   // Leaving a room used to uncover the lobby underneath the menu, with its dead-room
   // note still on screen (campaign B10).
   $('#lobby').hidden = true;
+  // A chip belongs to the board it named. Leaving that board hides it even if the
+  // transport still says reconnecting (T1.2a).
+  hideConnChip();
   showMenuButton();
-  $('#btn-history').hidden = true;
+  paintSignIn();
   startRoomListRefresh();
   $('#setup-hint').textContent = '';
+  // D-109: the home screen is a music screen, and the Music row says whether it plays. The
+  // manager only records the want until the first gesture, so a cold visit stays silent and
+  // the playlist starts at the unlock.
+  screenOwnsMusic = true;
+  if (app.prefs.music) app.audio.startMenuMusic();
 }
 
 // A table can close while the menu is open. The list was loaded once and kept a stale
@@ -762,13 +927,22 @@ function renderWatchNote() {
   }
 }
 
-// renderConnChip says when the table stopped answering. The poller gives up after
-// three consecutive failures rather than retrying forever, so the player needs a
-// way back in that is not a page reload.
+// hideConnChip is the screen-change half of the chip (T1.2a): the status can still
+// say 'reconnecting' when a lost seat, a closed room or a menu takes the board away.
+function hideConnChip() {
+  const chip = $('#conn-chip');
+  if (chip) chip.hidden = true;
+}
+
+// renderConnChip says when the table stopped answering. A transport blip is
+// 'reconnecting': the stream retries on a bounded backoff ladder, a poller for three
+// ticks, and neither touches the seat. Once the ladder is spent the same chip says so
+// and offers the one tap back in. A verdict on the seat never comes through here —
+// that is the lost-seat screen (T1.2).
 function renderConnChip() {
+  const state = coop.status;
   let chip = $('#conn-chip');
-  const offline = coop.status === 'offline';
-  if (!offline) {
+  if (state !== 'offline' && state !== 'reconnecting') {
     if (chip) chip.hidden = true;
     return;
   }
@@ -783,6 +957,10 @@ function renderConnChip() {
     board.parentNode.insertBefore(chip, board);
   }
   chip.hidden = false;
+  if (state === 'reconnecting') {
+    chip.replaceChildren(el('span', '', 'Reconnecting to the table…'));
+    return;
+  }
   chip.replaceChildren(
     el('span', '', 'The table stopped answering.'),
     el('button', { type: 'button', class: 'link-btn' }, 'Try again'),
@@ -794,6 +972,43 @@ function renderConnChip() {
   });
 }
 
+// hideStateBehindNotice is the screen-change half of the saved-state line, the same rule
+// hideConnChip follows: a table's save state means nothing on the menu.
+function hideStateBehindNotice() {
+  const chip = $('#save-chip');
+  if (chip) chip.hidden = true;
+}
+
+// renderStateBehindNotice says the table's saved state is behind (T2.4). The server drops
+// the flag on the write that catches the file up — every action's own snapshot is a
+// confirmed write, so its answer already says the state is current — and the same shape
+// arrives on a frame or a poll. The line is therefore transient, never sticky: the next
+// adopted answer without the flag hides it (stateBehindNotice decides whether to show it,
+// and it never does for a tab with no seat — except a solo game, which has no seat and is
+// told.
+function renderStateBehindNotice() {
+  const text = stateBehindNotice(coop.code ? coop : app);
+  let chip = $('#save-chip');
+  if (!text) {
+    if (chip) chip.hidden = true;
+    return;
+  }
+  if (!chip) {
+    chip = document.createElement('p');
+    chip.id = 'save-chip';
+    chip.className = 'conn-chip save-chip';
+    chip.setAttribute('role', 'status');
+    chip.setAttribute('aria-live', 'polite');
+    const board = $('#board');
+    if (!board || !board.parentNode) return;
+    board.parentNode.insertBefore(chip, board);
+  }
+  chip.hidden = false;
+  // A live region announces on mutation, so replacing the same sentence every render made a
+  // screen reader repeat an unchanged line on each one (Group 0 #6). Write only on change.
+  if (chip.textContent !== text) chip.replaceChildren(el('span', '', text));
+}
+
 // setModeLabel prints what this tab is: solo, a co-op table, or a spectator view.
 function setModeLabel(text) {
   const slot = document.querySelector('.brand-text small');
@@ -802,7 +1017,7 @@ function setModeLabel(text) {
   // This binary serves solo AND co-op, so its baseline label is "multi". It read
   // "solo" here, which made the multiplayer build look like the single-player one in
   // the very corner that names the build.
-  slot.textContent = `${text || 'multi'} `;
+  slot.textContent = `${text || t('app.mode_multi')} `;
   // The version stays a span in every mode. Dropping it in a room (the old code wrote
   // "co-op " and nothing else) also lost the build label for the rest of the session,
   // because the health response had nothing left to fill.
@@ -813,14 +1028,34 @@ function setModeLabel(text) {
   slot.append(span);
 }
 
-function showLobby() {
+// showLobby paints the room's lobby shape. Three screens share it and only one of them
+// wants music (D-109): a waiting room does, while the rematch lobby and the lost-seat
+// screen are not waiting rooms - the first is after the deal, the second has no seat.
+// `music` is the caller naming which of the three this is, because they all look alike.
+function showLobby({ music = false } = {}) {
   document.body.classList.remove('is-coop');
   $('#setup').hidden = true;
   $('#board').hidden = true;
   stopRoomListRefresh();
   $('#lobby').hidden = false;
+  // The stream keeps running in a waiting room, so the lobby is not a place to hide
+  // the chip: a lobby whose retry ladder is spent would otherwise be a frozen table
+  // with no indicator and no restart route (the chip's "Try again" is the only one).
+  // A seat verdict still hides it, because it is the lost-seat screen's news.
+  if (coop.status === 'offline' || coop.status === 'reconnecting') {
+    renderConnChip();
+  } else {
+    hideConnChip();
+  }
   showMenuButton();
-  $('#btn-history').hidden = true;
+  paintSignIn();
+  // A lobby is never the end sheet: the rematch lobby, the waiting room and the
+  // lost-seat screen all end any result track that was still playing.
+  app.audio.stopEndStinger();
+  // Only the pre-deal waiting room is a music screen (see screenOwnsMusic).
+  screenOwnsMusic = music;
+  if (music && app.prefs.music) app.audio.startMenuMusic();
+  else app.audio.stopMenuMusic();
 }
 
 // enterRoom joins, reclaims, or watches, then draws whichever screen the room is in.
@@ -850,31 +1085,48 @@ async function enterRoom(code, params) {
       await refreshRoom();
     }
   } catch (err) {
-    if (err.status === 401) {
+    // One rule for every arm: app.js asks the same transport table the stream and the
+    // poller ask. A 401 is a verdict on the chair only when its body names the
+    // credential, and a 404 is the only HTTP room verdict ADR-018 allows — a proxy's
+    // 410 is weather, not a reason to forget a live player's seat.
+    const outcome = classifyTransport({
+      status: err && err.status,
+      error: err && err.body && err.body.error,
+    });
+    if (outcome === SEAT_LOST) {
       // The stored token is dead: the chair was taken by another device, or the host
       // removed it. Joining the lowest free chair here silently seated the tab in
       // somebody else's chair with that chair's hand (playtest 3, Phase B: seat 1 came
       // back as seat 3). Say what happened; the player taps to take a chair.
-      loseRoomSeat('Your seat at this table is gone. Another device took it, or the host removed it.');
+      loseRoomSeat(t('error.seat_lost'));
       return;
     } else if (err.status === 409 && err.body && err.body.error === 'bad_rejoin_key') {
+      clearRoom();
       showSetup();
-      $('#coop-hint').textContent = 'That reconnect link has expired or was already used. Ask the host for another.';
+      $('#coop-hint').textContent = t('error.reconnect_expired');
       return;
     } else if (err.status === 409 && err.body && err.body.error === 'game_started') {
       // A tab with no seat record (a browser restart, a new device) cannot join a dealt
       // table, and the menu used to say only "Could not open that room". The host can
       // mint a one-use link for that chair, so say so.
+      clearRoom();
       showSetup();
-      $('#coop-hint').textContent = 'This table has already dealt. Ask the host for a reconnect link.';
+      $('#coop-hint').textContent = t('error.table_already_dealt');
       return;
-    } else if (err.status === 404 || err.status === 410) {
+    } else if (outcome === ROOM_GONE) {
+      // The room is gone: that is a server-authored verdict on the room, so the
+      // credential goes with it and the menu says what happened.
+      clearRoom(ROOM_GONE);
       showSetup();
-      $('#coop-hint').textContent = 'That room has ended.';
+      $('#coop-hint').textContent = t('error.room_ended');
       return;
     } else {
+      // Not a verdict on the seat: a network failure, or a server this build does not
+      // understand. The menu is the right screen for a join that never opened, and the
+      // token must survive it (T1.2).
+      clearRoom();
       showSetup();
-      $('#coop-hint').textContent = 'Could not open that room.';
+      $('#coop-hint').textContent = t('error.could_not_open_room');
       return;
     }
   }
@@ -926,9 +1178,8 @@ function stopUpdates() {
 // Nothing here is interactive: no dismiss button, no pointer capture. A play with
 // several cards shows every card at once, because they left the hand together.
 
-const REVEAL_HOLD = 1400;
-const REVEAL_FLY = 420;
-const ROYAL_HOLD = 1300;
+// The reveal's durations live in format.js (REVEAL_TIMING) so the server mirror can be
+// held to the same numbers by a shared fixture; see revealTiming() there.
 
 const revealQueue = [];
 let revealBusy = false;
@@ -1005,6 +1256,27 @@ function queueTableReveal(item) {
   if (!revealBusy) nextTableReveal();
 }
 
+// announceNews is the board's only voice (A5.3). #table-announcer is the single polite
+// region that speaks for board state — it has to stay mounted with its content written
+// later, because a role=status region inserted together with its text is often never
+// announced — so every board sentence goes through here: the reveal panels' line and
+// the render's diff of the board's own facts.
+//
+// Two rules, both about speaking once. A sentence identical to what the region already
+// says is not written at all: a live region announces on mutation, so rewriting it
+// re-announces what the player just heard (Group 0 #6). And two facts that land in the
+// same frame — a royal falls and the turn moves — append instead of replacing, because a
+// second write in one task discards the first before a screen reader can read it out.
+let newsJoining = false;
+function announceNews(sentence) {
+  const region = $('#table-announcer');
+  if (!region || !sentence) return;
+  const text = newsJoining && region.textContent ? `${region.textContent}. ${sentence}` : sentence;
+  if (!newsJoining) queueMicrotask(() => { newsJoining = false; });
+  newsJoining = true;
+  if (region.textContent !== text) region.textContent = text;
+}
+
 function nextTableReveal() {
   const item = revealQueue.shift();
   if (!item) {
@@ -1016,7 +1288,8 @@ function nextTableReveal() {
   const theme = state.theme || app.prefs.theme;
   const royal = Boolean(item.royal);
   const meta = royal ? null : seatMeta(state, item.seat);
-  const word = item.kind === 'defend' ? 'defends' : item.kind === 'jester' ? 'plays a Jester' : 'attacks';
+  const word = item.kind === 'defend' ? t('board.reveal_defends')
+    : item.kind === 'jester' ? t('board.reveal_plays_jester') : t('board.reveal_attacks');
   // The panel is visual; the sentence goes to the persistent live region, because a
   // role=status region inserted together with its text is often never announced.
   const overlay = el('div', { id: 'table-reveal', class: `table-reveal is-${item.kind}${royal ? ' is-royal' : ''}` });
@@ -1035,7 +1308,7 @@ function nextTableReveal() {
   const label = royal
     ? el('p', { class: 'reveal-label' },
       el('b', {}, royalTitle),
-      item.kind === 'defeat' ? ' is Defeated' : ' enters the fight')
+      item.kind === 'defeat' ? t('board.reveal_label_defeated') : t('board.reveal_label_enters'))
     : el('p', { class: 'reveal-label' }, el('b', {}, meta.name), ` ${word}`);
   const cards = el('div', { class: 'reveal-cards' });
   for (const id of item.cards) {
@@ -1056,43 +1329,59 @@ function nextTableReveal() {
   panel.append(symbol, label, cards);
   overlay.append(panel);
   document.body.append(overlay);
-  const announcer = $('#table-announcer');
-  if (announcer) {
-    announcer.textContent = royal
-      ? `${royalTitle} ${item.kind === 'defeat' ? 'is defeated' : 'enters the fight'}`
-      : `${meta.name} ${word} ${item.cards.length === 1 ? '1 card' : `${item.cards.length} cards`}`;
-  }
+  announceNews(royal
+    ? `${royalTitle} ${item.kind === 'defeat' ? t('board.reveal_news_defeated') : t('board.reveal_news_enters')}`
+    : `${meta.name} ${word} ${t('board.reveal_cards', { count: item.cards.length })}`);
 
   const still = app.prefs.animations === 'off'
     || (typeof matchMedia === 'function' && matchMedia('(prefers-reduced-motion: reduce)').matches);
   // A royal panel has no pile to fly to: it is news about the table, not a card
-  // leaving a hand, so it holds and fades in place.
-  const hold = still ? 1000 : royal ? ROYAL_HOLD : REVEAL_HOLD;
+  // leaving a hand, so it holds and fades in place (revealTiming's `mode`).
+  const timing = revealTiming(item, { still });
   setTimeout(() => {
-    if (still || royal) {
+    if (timing.mode === 'fade') {
       overlay.classList.add('is-fading');
-      setTimeout(() => { overlay.remove(); nextTableReveal(); }, 260);
+      setTimeout(() => { overlay.remove(); nextTableReveal(); }, timing.fade);
       return;
     }
     const target = $(item.kind === 'attack' ? '#pile-attack' : '#pile-discard');
     const to = target ? target.getBoundingClientRect() : null;
     const imgs = [...cards.querySelectorAll('.reveal-card')];
     overlay.classList.add('is-flying');
-    for (const img of imgs) {
-      const from = img.getBoundingClientRect();
-      if (!to || to.width === 0) {
-        img.style.opacity = '0';
-        continue;
-      }
-      const dx = (to.left + to.width / 2) - (from.left + from.width / 2);
-      const dy = (to.top + to.height / 2) - (from.top + from.height / 2);
-      const scale = Math.max(0.25, Math.min(1, to.width / from.width));
-      img.style.transition = `transform ${REVEAL_FLY}ms ease-in, opacity ${REVEAL_FLY}ms ease-in`;
-      img.style.transform = `translate(${dx}px, ${dy}px) scale(${scale})`;
-      img.style.opacity = '0.15';
-    }
-    setTimeout(() => { overlay.remove(); nextTableReveal(); }, REVEAL_FLY + 40);
-  }, hold);
+    imgs.forEach((img, i) => {
+      // One face at a time: a three-card play reads as three cards leaving the hand,
+      // not as a block. The delay is per face and the panel's own teardown waits for
+      // the last one (timing.total), so the queue cannot start early.
+      const later = i * timing.stagger;
+      const fly = () => {
+        const from = img.getBoundingClientRect();
+        if (!to || to.width === 0) {
+          img.style.opacity = '0';
+          return;
+        }
+        const dx = (to.left + to.width / 2) - (from.left + from.width / 2);
+        const dy = (to.top + to.height / 2) - (from.top + from.height / 2);
+        const scale = Math.max(0.25, Math.min(1, to.width / from.width));
+        img.style.transition = `transform ${timing.fly}ms ease-in, opacity ${timing.fly}ms ease-in`;
+        img.style.transform = `translate(${dx}px, ${dy}px) scale(${scale})`;
+        img.style.opacity = '0.15';
+      };
+      if (later > 0) setTimeout(fly, later); else fly();
+    });
+    setTimeout(() => { overlay.remove(); nextTableReveal(); }, timing.total - timing.hold);
+  }, timing.hold);
+}
+
+// roomGoneToMenu is the ROOM_GONE outcome of the transport table (ADR-018 item 5,
+// T1.2): the server cancelled, closed or expired the room, or it is not there any
+// more. The room and its credential go, and the tab lands on the menu with a line that
+// says why. It is deliberately not the lost-seat screen — nothing took this chair.
+function roomGoneToMenu(message) {
+  stopUpdates();
+  history.replaceState(null, '', '/');
+  clearRoom(ROOM_GONE);
+  showSetup();
+  toast(message || t('error.room_ended'));
 }
 
 // renderRoomScreen picks the lobby or the board from the room the server reports.
@@ -1101,46 +1390,83 @@ function renderRoomScreen() {
   if (coop.room.cancelled) {
     // A closed table returns every guest to the menu. Showing the waiting-room screen
     // with a dead-room note left them stranded under the closed board (campaign B14).
-    stopUpdates();
-    clearRoom();
-    history.replaceState(null, '', '/');
-    showSetup();
-    toast('The host closed the table');
+    roomGoneToMenu(t('lobby.host_closed_table'));
     return;
   }
-  // A seat the server no longer honours (taken over, or the room deleted) has to leave
-  // the board — and the waiting room too: a kicked guest used to keep a stale lobby
-  // with its name on a chair that was gone. This check comes before the lobby branch
-  // because the stream and the poller can both find out first.
-  if (coop.status === 'seat_lost' || coop.status === 'room_ended') {
+  // A seat the server no longer honours (taken over) has to leave the board — and the
+  // waiting room too: a kicked guest used to keep a stale lobby with its name on a
+  // chair that was gone. This check comes before the lobby branch because the stream
+  // and the poller can both find out first.
+  if (coop.status === 'seat_lost') {
     loseRoomSeat();
     return;
   }
-  if (coop.lobby) {
+  // The room ended: the menu, not the lost-seat screen. Nothing took this chair.
+  if (coop.status === 'room_ended') {
+    roomGoneToMenu();
+    return;
+  }
+  // The chip belongs to the transport, not the board: a lobby still has a live stream,
+  // so it is drawn before the lobby branch returns rather than only at the end of the
+  // board path. showLobby() keeps it only while the transport has something to say.
+  renderConnChip();
+  // The saved-state note belongs to the same strip and has the same lifetime: a seat in
+  // the waiting room is owed it too, and every branch below returns early.
+  renderStateBehindNotice();
+  // Play again moves the room to a rematch lobby (ADR-018 / D-102) and the end sheet
+  // belongs to the game that just ended. Every seat closes that sheet here, not only the
+  // host in its own button handler: the guest used to keep a full-screen sheet over the
+  // lobby and never learn the host had asked for a rematch, even though the frame said
+  // so. Only the end sheet is closed — a menu or the history drawer is the player's.
+  if (inRematchLobby(coop.room) && $('#end-sheet')) closeOverlay();
+  // A rematch lobby is a third screen: not the waiting room (the server keeps `lobby`
+  // false, because the room has been dealt to), and not the board (its finished one is
+  // behind the next deal). Without this branch the finished board was drawn under a
+  // sheet nobody could dismiss.
+  if (inRematchLobby(coop.room)) {
+    // History and Copy log read the finished game out of app.state, so the tab needs it
+    // even when it arrives straight from a reload with no earlier board render.
+    if (coop.state) app.state = coop.state;
     showLobby();
+    renderLobby();
+    setModeLabel(coop.watchId ? t('app.mode_watching') : t('app.mode_coop'));
+    return;
+  }
+  if (coop.lobby) {
+    // D-109: the pre-deal waiting room is the second music screen. Idempotent, because
+    // every frame of the room poll passes through here.
+    showLobby({ music: true });
     renderLobby();
     // The header names the mode in the waiting room too: it read "solo" at a table
     // until the cards were dealt.
-    setModeLabel(coop.watchId ? 'watching' : 'co-op');
+    setModeLabel(coop.watchId ? t('app.mode_watching') : t('app.mode_coop'));
     return;
   }
   if (coop.state) {
     $('#lobby').hidden = true;
     document.body.classList.add('is-coop');
     app.state = coop.state;
+    if (app.seatShown !== coop.seat) {
+      app.seatShown = coop.seat;
+      app.selected.clear();
+    }
     showBoard();
     render();
     flushTableReveal();
   }
   // The header names the mode, so a room never looks like a solo run.
-  setModeLabel(coop.watchId ? 'watching' : 'co-op');
+  setModeLabel(coop.watchId ? t('app.mode_watching') : t('app.mode_coop'));
   renderWatchNote();
-  renderConnChip();
 }
 
 function renderLobby() {
   const host = $('#lobby-body');
   if (!host || !coop.room) return;
+  if (inRematchLobby(coop.room)) {
+    renderRematchLobby(host);
+    return;
+  }
+  setLobbyHeading(WAITING_TITLE, WAITING_LEDE);
   host.replaceChildren(lobbyBody(coop.room, async (action, a, b) => {
     try {
       if (action === 'start') await startGame();
@@ -1156,7 +1482,7 @@ function renderLobby() {
       await refreshRoom();
       renderRoomScreen();
     } catch (err) {
-      toast(err.message === 'not_ready' ? 'Not everyone is ready yet.' : err.message);
+      toast(err.message === 'not_ready' ? t('error.not_ready') : err.message);
       // A refused switch must show the value the server still has, not the one the
       // click drew.
       try {
@@ -1170,22 +1496,428 @@ function renderLobby() {
   // The host can start the moment two seats are ready; a player who is not the host
   // gets the same button, and the server decides.
   if (isHost() && !coop.room.startable && coop.room.players >= 2) {
-    const note = el('p', { class: 'lobby-note' }, 'Waiting for every seat to be ready.');
+    const note = el('p', { class: 'lobby-note' }, t('lobby.waiting_every_seat'));
     $('#lobby-body').append(note);
+  }
+}
+
+// The waiting room's words are index.html's, and they are wrong once the cards are out:
+// "Names are dealt with the cards" was on screen while the finished game's seats sat
+// under it. renderLobby sets the heading for the screen it is actually drawing.
+const WAITING_TITLE = t('lobby.waiting_title');
+const WAITING_LEDE = t('lobby.waiting_lede');
+
+function setLobbyHeading(title, lede) {
+  const heading = $('#lobby .lobby-title');
+  const copy = $('#lobby .lede');
+  if (heading && heading.textContent !== title) heading.textContent = title;
+  if (copy && copy.textContent !== lede) copy.textContent = lede;
+}
+
+// renderRematchLobby paints the room after a finished game (ADR-018 / D-102). It runs on
+// a reload as well as on the host's Play again: the state frame carries `room.rematch`,
+// so reaching this screen never depends on having pressed the button in this tab.
+function renderRematchLobby(host) {
+  const model = rematchLobbyModel(coop.room, {
+    isHost: isHost(),
+    watching: isSpectator(),
+    result: coop.state ? { won: Boolean(coop.state.won) } : null,
+  });
+  setLobbyHeading(model.title, model.lede);
+  host.replaceChildren(rematchLobbyBody(model, async (action) => {
+    if (action === 'start') {
+      try {
+        await startGame();
+        renderRoomScreen();
+      } catch (err) {
+        toast(err.message === 'not_ready' ? t('error.not_ready') : err.message);
+        // The refusal may be about a seat this tab has not seen change: re-read it.
+        try {
+          await refreshRoom();
+          renderRoomScreen();
+        } catch {
+          /* the room may be gone; the toast already said what happened */
+        }
+      }
+      return;
+    }
+    const logs = logActions();
+    if (typeof logs[action] === 'function') await logs[action]();
+  }));
+}
+
+// ---------------------------------------------------------------- lesson
+
+// adoptLesson installs (or clears) the script this session follows. Every session load goes
+// through here, so a reload restores the strip and an ordinary game clears it.
+function adoptLesson(payload) {
+  lesson.info = payload && Array.isArray(payload.steps) ? payload : null;
+  lesson.outline = [];
+}
+
+// lessonProgress is the server's answer, defensively read: a payload from an older build has
+// no step, and that must degrade to "not started" rather than to a broken strip.
+function lessonProgress() {
+  if (!lesson.info) return { step: 0, left: false, done: false };
+  const step = Number.isFinite(lesson.info.step) ? Math.max(0, lesson.info.step) : 0;
+  const left = Boolean(lesson.info.left);
+  return { step, left, done: !left && step >= lesson.info.steps.length };
+}
+
+// lessonTourStop reports whether the script is parked on a narration step. It reads the same place the
+// strip does, so the guard and the words on screen can never disagree about which step is showing.
+function lessonTourStop() {
+  if (!lesson.info || coop.code) return false;
+  const { step, left, done } = lessonProgress();
+  if (left || done) return false;
+  const st = (lesson.info.steps || [])[step];
+  return Boolean(st) && (st.kind === 'tour' || st.kind === 'watch');
+}
+
+// renderLesson paints the strip. It is called from render(), so every existing re-render path
+// keeps it true without a second subscription.
+function renderLesson() {
+  const strip = $('#lesson-strip');
+  if (!strip) return;
+  if (!lesson.info || coop.code) {
+    // A table has no script: the strip is solo-only, and a coop session never carries one.
+    strip.hidden = true;
+    return;
+  }
+  const { step, left, done } = lessonProgress();
+  const state = done ? 'done' : left ? 'free' : 'lesson';
+  const view = stripView({
+    steps: lesson.info.steps,
+    index: step,
+    state,
+    title: lesson.info.title,
+    chapters: lesson.info.chapters,
+  });
+  strip.hidden = false;
+  strip.dataset.lessonState = state;
+  $('#lesson-count').textContent = view.count;
+  $('#lesson-line').textContent = view.line;
+  // The cards the step names, in the open. This is the fix for the three-5s bug: the strip says
+  // which 5s it means instead of leaving the player to work it out from "a pair of 5s".
+  const cards = $('#lesson-cards');
+  if (cards) {
+    cards.textContent = view.cards || '';
+    cards.hidden = !view.cards;
+  }
+  // Outlined as soon as the step arms — asking for a pointer was the bug, not the feature.
+  // A tour step outlines nothing: it wants a read, then Next.
+  lesson.outline = state === 'lesson' && !view.tour ? cardsToOutline(lesson.info.steps[step]) : [];
+  const next = $('#btn-lesson-next');
+  if (next) {
+    // One button, two jobs: Next walks a tour stop, Continue reopens the hand-over. Dismissing the sheet
+    // with Esc must not lose the choice, so the strip owns the way back in.
+    next.hidden = !(view.next || view.action === 'continue');
+    next.textContent = view.action === 'continue' ? t('lesson.continue') : t('lesson.next');
+    next.dataset.action = view.action || 'next';
+  }
+  if (view.state === 'done' && !lesson.endShown) openLessonEndSheet();
+  $('#btn-lesson-back').hidden = !view.back;
+  applyLessonFocus(state === 'lesson' ? view.focus : '');
+  // The outline is applied by renderHand, which runs before this; marking the cards here
+  // keeps one owner for the class and avoids a second pass over the hand.
+  for (const card of $$('#hand .card')) {
+    card.classList.toggle('is-scripted', lesson.outline.includes(card.dataset.cardId));
+  }
+}
+
+// openLessonEndSheet is the hand-over: the guided turns are over and the game is not. The player can
+// take it from here, or hand the seat to a bot and watch (the operator's idea: can a bot win from the
+// position the lesson leaves you in?).
+function openLessonEndSheet() {
+  lesson.endShown = true;
+  overlay('lesson-end', () => {
+    const frag = document.createDocumentFragment();
+    frag.append(el('h2', { text: t('lesson.hand_over_title') }));
+    // The count is read from the board, not written into the copy: the first version said "eleven
+    // royals still stand" while the authored castle held three, and a hand-over that lies about the
+    // size of the job is worse than one that says nothing.
+    const left = Number(app.state && app.state.castleCount);
+    const standing = Number.isFinite(left)
+      ? t('lesson.royals_standing', { count: left + 1 })
+      : t('lesson.royals_rest');
+    frag.append(el('p', { text: t('lesson.hand_over_body', { standing }) }));
+    frag.append(el('p', { class: 'hint', text: t('lesson.hand_over_note') }));
+    const row = el('div', { class: 'sheet-actions' });
+    row.append(
+      el('button', {
+        type: 'button',
+        class: 'ghost',
+        text: t('lesson.watch_bot'),
+        onclick: async () => {
+          closeOverlay();
+          try {
+            const { status } = await api(`/api/sessions/${app.sessionId}/bot`, { method: 'POST', body: '{}' });
+            if (status !== 200) {
+              // Refused (no lesson any more, or the session moved on): a banner would promise a bot that
+              // is not there, and a watcher that never sees a move.
+              toast(t('lesson.bot_refused'));
+              return;
+            }
+            lesson.bot = true;
+            // Do NOT re-arm the auto-open: the sheet must stay closed while the player watches, and the
+            // strip's Continue is the way back to it.
+            startBotWatch();
+            renderBotBanner();
+            toast(t('lesson.bot_playing'));
+          } catch (err) {
+            toast(err.message || t('lesson.bot_start_failed'));
+          }
+        },
+      }),
+      el('button', {
+        type: 'button',
+        class: 'primary',
+        text: t('app.keep_playing'),
+        onclick: async () => {
+          closeOverlay();
+          try {
+            // The hand-over bumps the server's sequence, so the page must adopt the answer: otherwise its
+            // next action carries the old seq and is refused as stale, on the first move after the lesson.
+            const { body } = await api(`/api/sessions/${app.sessionId}/lesson/finish`, { method: 'POST', body: '{}' });
+            // A 409 carries {error, tutorial}, not a session: adopting it would wipe this tab's id and seq.
+            if (body && body.state) adoptSession(body);
+            lesson.info = null;
+            lesson.endShown = false;
+            // The server stops the bot with the hand-over; the banner has to go with it, which is what
+            // resetBotSeat does (clearing the flag alone left a dead banner over the board).
+            resetBotSeat();
+            render();
+          } catch (err) {
+            toast(err.message || t('lesson.hand_over_failed'));
+          }
+        },
+      }),
+    );
+    frag.append(row);
+    return frag;
+  });
+}
+
+// renderBotBanner shows that a bot holds this seat, and how to take it back. It is deliberately a
+// plain banner and not a modal: the point is to WATCH the board.
+// startBotWatch keeps a solo page in step with the bot. A room has a stream; a solo session does not, so
+// this is the one place a solo page polls — otherwise "Watch a bot finish it" started a bot the player
+// could not see, which is what it did before.
+function startBotWatch() {
+  stopBotWatch();
+  let misses = 0;
+  botWatch.timer = setInterval(async () => {
+    if (!lesson.bot || !app.sessionId) {
+      stopBotWatch();
+      return;
+    }
+    try {
+      const { status, body } = await api(`/api/sessions/${app.sessionId}`);
+      if (status !== 200 || !body || !body.state) {
+        if (++misses > 3) stopBotWatch();
+        return;
+      }
+      misses = 0;
+      // seq is top-level in the server's answer, not inside the state: comparing the wrong field made
+      // this guard always true, so every tick re-adopted the board and dropped the player's selection.
+      if (body.seq !== app.seq) {
+        adoptSession(body);
+        render();
+      }
+      // Another tab can end the lesson under this one. The adopted payload then carries no tutorial, so the
+      // seat is no longer a bot's: clear the flag, the banner and this poll, or a dead "A bot is playing
+      // this seat" banner and a Stop button that stops nothing stay on screen forever (B7).
+      if (!body.tutorial) {
+        resetBotSeat();
+        render();
+        return;
+      }
+      if (body.state.phase === 'won' || body.state.phase === 'lost') {
+        // The game is over, so the bot has nothing left to play: clear the flag too, or the banner (and its
+        // Stop button, which now stops nothing) stays over the end sheet.
+        stopBotWatch();
+        if (lesson.bot) {
+          lesson.bot = false;
+          renderBotBanner();
+        }
+      }
+    } catch {
+      if (++misses > 3) stopBotWatch();
+    }
+  }, 900);
+}
+
+// resetBotSeat forgets a watched bot. Called whenever the page leaves the game the bot belonged to.
+function resetBotSeat() {
+  lesson.bot = false;
+  stopBotWatch();
+  const bar = $('#bot-banner');
+  if (bar) bar.remove();
+}
+
+function stopBotWatch() {
+  if (botWatch.timer) clearInterval(botWatch.timer);
+  botWatch.timer = 0;
+}
+
+function renderBotBanner() {
+  let bar = $('#bot-banner');
+  // Only a lesson has a bot to watch. The flag is module state, and it used to survive into the next run:
+  // a player who watched a lesson bot and then started a game saw "A bot is playing this seat" over their
+  // own board, with a Stop button that cancelled nothing.
+  if (!lesson.bot || !lesson.info) {
+    if (bar) bar.remove();
+    return;
+  }
+  if (!bar) {
+    bar = el('div', { class: 'bot-banner', id: 'bot-banner', role: 'status' });
+    bar.append(el('span', { text: t('lesson.bot_playing') }));
+    bar.append(el('button', {
+      type: 'button',
+      class: 'ghost small',
+      text: t('lesson.bot_stop'),
+      onclick: async () => {
+        try {
+          await api(`/api/sessions/${app.sessionId}/bot`, { method: 'DELETE' });
+        } catch {
+          /* the bot may already have finished */
+        }
+        lesson.bot = false;
+        renderBotBanner();
+      },
+    }));
+    const board = $('#board');
+    if (board) board.append(bar);
+  }
+}
+
+// applyLessonFocus draws the ring on the area a step names. One ring at a time, removed the moment the
+// step changes: two rings would make the strip point at two things at once.
+function applyLessonFocus(token) {
+  for (const el of $$('.is-lesson-focus')) el.classList.remove('is-lesson-focus');
+  const sel = focusSelector(token);
+  if (!sel) return;
+  const target = $(sel);
+  if (target) target.classList.add('is-lesson-focus');
+  else if (token) console.warn(`lesson: focus token ${token} has no target`);
+}
+
+// nextLessonStep advances a tour stop. The server owns the step index, so a tour stop is a real
+// request, not a local hop: a reload mid-tour lands on the same step.
+async function nextLessonStep() {
+  const btn0 = $('#btn-lesson-next');
+  if (btn0 && btn0.dataset.action === 'continue') {
+    openLessonEndSheet();
+    return;
+  }
+  if (!lesson.info || !app.sessionId || app.busy) return;
+  const btn = $('#btn-lesson-next');
+  if (btn) btn.disabled = true;
+  app.busy = true;
+  try {
+    const { body } = await api(`/api/sessions/${app.sessionId}/lesson/next`, {
+      method: 'POST',
+      body: JSON.stringify({ actionId: newActionId() }),
+    });
+    if (body && body.state) {
+      app.seq = body.seq ?? app.seq;
+      app.state = body.state;
+      adoptLesson(body.tutorial || null);
+      render();
+    }
+  } catch (err) {
+    toast(err.message || t('lesson.turn_page_failed'));
+  } finally {
+    app.busy = false;
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function startLesson(id = '') {
+  let lessonID = id;
+  if (!lessonID) {
+    try {
+      const res = await api('/api/tutorials', { method: 'GET' });
+      lessonID = res.body && res.body.lessons && res.body.lessons[0] ? res.body.lessons[0].id : '';
+    } catch {
+      /* fall through to the message below */
+    }
+  }
+  if (!lessonID) {
+    toast(t('lesson.none_available'));
+    return;
+  }
+  try {
+    await createGame({ tutorial: lessonID });
+    pushToastLine(t('lesson.learn_to_play', { title: lesson.info ? lesson.info.title : lessonID }));
+  } catch (err) {
+    toast(err.message || t('lesson.start_failed'));
+  }
+}
+
+// backToLesson re-deals the lesson from the server. The board has diverged by the time this
+// button exists, so resetting the step index alone would point at cards the player no longer
+// holds — the lesson restarts as a game, not as a narration pointer.
+async function backToLesson() {
+  if (!app.sessionId) return;
+  try {
+    // The lesson inherits the player's theme, so the re-deal must send it: an empty body made the server
+    // fall back to "official" and the new jester pair or reveal art no longer matched the board.
+    const { body } = await api(`/api/sessions/${app.sessionId}/restart`, {
+      method: 'POST',
+      body: JSON.stringify({ theme: app.prefs.theme, rules: app.prefs.rules, jokers: app.prefs.jokers, jokersCustom: app.prefs.jokersPicked }),
+    });
+    if (body) adoptSession(body);
+  } catch (err) {
+    toast(err.message || t('lesson.restart_failed'));
   }
 }
 
 function showBoard() {
   $('#setup').hidden = true;
   $('#board').hidden = false;
+  // Coming back to a board must restore the chip if the transport is still blipping.
+  renderConnChip();
   stopRoomListRefresh();
   $('#btn-menu').hidden = false;
-  $('#btn-history').hidden = false;
+  paintSignIn();
+  // D-109: the deal ends the menu playlist. Every route onto a board comes through here,
+  // so this is also the stop for a reload that resumes a game and for a spectator's table.
+  screenOwnsMusic = false;
+  app.audio.stopMenuMusic();
+}
+
+// confirmAbandon asks before it throws a run away. The menu item used to abandon on one click: a run is
+// the one thing on this screen nobody can get back.
+// needsAbandonConfirm is the decision on its own, so it can be checked without ending a run.
+function needsAbandonConfirm(state) {
+  // A finished game is not abandoned: there is nothing left to lose, and a warning here is noise.
+  return !(state && (state.phase === 'won' || state.phase === 'lost'));
+}
+
+function confirmAbandon() {
+  if (!needsAbandonConfirm(app.state)) {
+    abandonGame();
+    return;
+  }
+  overlay('abandon-confirm', (sheet) => {
+    const frag = document.createDocumentFragment();
+    frag.append(el('h2', { text: t('board.abandon_title') }));
+    frag.append(el('p', { text: t('board.abandon_body') }));
+    const row = el('div', { class: 'sheet-actions' });
+    row.append(
+      el('button', { type: 'button', class: 'ghost', text: t('app.keep_playing'), onclick: () => closeOverlay() }),
+      el('button', { type: 'button', class: 'danger', text: t('board.abandon_run'), onclick: () => { closeOverlay(); abandonGame(); } }),
+    );
+    frag.append(row);
+    return frag;
+  });
 }
 
 // abandonGame ends the current run and returns to the setup screen.
 async function abandonGame() {
   const id = app.sessionId;
+  resetBotSeat();
   closeOverlay();
   app.sessionId = null;
   app.state = null;
@@ -1204,7 +1936,7 @@ async function abandonGame() {
     }
   }
   showSetup();
-  toast('Run abandoned');
+  toast(t('board.run_abandoned'));
 }
 
 // ---------------------------------------------------------------- rendering
@@ -1250,12 +1982,17 @@ function render() {
   updateBubbles(s);
   renderSeats();
   renderTable(s);
+  renderLesson();
+  // A5.3: after the board is drawn, say what changed — whose turn it is, what is left
+  // of the royal, what its attack leaves, the end of the game. announceBoard diffs
+  // against the last frame, so a re-render of the same board says nothing at all.
+  announceBoard(s);
   // A spectator has no turn and no hand, so the action bar has nothing to offer and
   // would only show a button that cannot be pressed.
   const bar = document.querySelector('.actionbar');
   if (bar) bar.hidden = Boolean(coop.watchId);
   if (!$('#history-drawer').hidden) renderHistory(s);
-  if ((s.won || s.lost) && !$('#end-sheet')) scheduleEndSheet(s);
+  if (endSheetWanted() && !$('#end-sheet')) scheduleEndSheet(s);
   // The board behind a finished game must not go on inviting a play: the banner and the
   // buttons described a live turn while the result sheet was open.
   if (s.won || s.lost) {
@@ -1330,7 +2067,7 @@ function renderSeats() {
           await viewAs(seat);
           renderRoomScreen();
         } catch (err) {
-          toast(err.status === 403 ? 'The host turned hand-viewing off.' : 'Could not switch view.');
+          toast(err.status === 403 ? t('error.hand_viewing_off') : t('error.could_not_switch_view'));
         }
       };
       chip.addEventListener('click', go);
@@ -1352,6 +2089,54 @@ function setCounter(id, value) {
   node.textContent = String(Number(value) || 0);
 }
 
+// boardFacts is everything the board says about itself, from one source: the turn
+// line the co-op banner prints and the live region announces (A5.3), and the two
+// counters beside the royal. The banner and the announcement read the same snapshot,
+// so a change to one cannot leave the other describing a different table.
+function boardFacts(s) {
+  const seat = typeof s.activeSeat === 'number' && s.activeSeat >= 0 ? s.activeSeat : 0;
+  const seats = (coop.room && coop.room.seats) || [];
+  const roomSeat = seats.find((x) => x.seat === seat);
+  const lostSeat = seats.find((x) => x.seat === s.lostSeat);
+  const legal = s.legal || [];
+  const total = Number(s.enemyHealth) || 0;
+  const base = Number(s.enemyAttack) || 0;
+  return {
+    turnNo: Number(s.turnNo) || 0,
+    seat,
+    // Solo has no table to wait for: every turn on that board is this tab's own.
+    mine: coop.code ? (coop.seat === seat && !coop.watchId) : true,
+    who: (roomSeat && roomSeat.name) || t('board.someone'),
+    waiting: (coop.room && coop.room.waitingFor) || '',
+    paying: s.phase === 'step4_pre' || s.phase === 'step4_discard',
+    canFlip: legal.some((a) => a.type === 'flip_jester'),
+    canYield: legal.some((a) => a.type === 'yield'),
+    won: Boolean(s.won),
+    lost: Boolean(s.lost),
+    lostNote: s.lost && lostSeat ? t('board.could_not_pay_seat', { name: lostSeat.name }) : '',
+    // The royal's NAME, not the label the board prints beside it: the counter reads
+    // "J♠" on screen, which a screen reader would spell out. The reveal panel makes
+    // the same choice, so the region and the panel name the royal the same way.
+    royal: s.enemy ? ((textFor(s.enemy.id) || {}).title || royalName(s.enemy.id)) : '',
+    total,
+    left: Math.max(0, total - (Number(s.damage) || 0)),
+    base,
+    landing: Math.max(0, Math.min(base, Number(s.incoming) || 0)),
+  };
+}
+
+// announceBoard says what changed on the board, once (A5.3). It runs from render(),
+// which is the one place every path — a play, a poll, a stream frame, a re-render for
+// the drawer — reaches the screen, so no path can change the board in silence and none
+// can announce it twice. The copy is voice.boardNews; the diff is against the facts
+// this function last announced.
+function announceBoard(s) {
+  const next = boardFacts(s);
+  const news = boardNews(app.boardSaid, next);
+  app.boardSaid = next;
+  announceNews(news);
+}
+
 // renderTable draws the co-op furniture: the turn banner and the seat rail.
 // Solo never reaches here (body.is-coop is only set inside a room).
 function renderTable(s) {
@@ -1360,44 +2145,20 @@ function renderTable(s) {
   if (banner) banner.hidden = !coopMode;
   if (!coopMode) return;
 
-  // The banner is in the acting seat's own colour — never gold, even when it is you.
-  const activeSeat = coop.state && coop.state.activeSeat >= 0 ? coop.state.activeSeat : 0;
-  const seats = (coop.room && coop.room.seats) || [];
-  const seat = seats.find((x) => x.seat === activeSeat);
-  const name = (seat && seat.name) || 'Someone';
-  const mine = coop.seat === activeSeat && !coop.watchId;
+  const facts = boardFacts(s);
   if (banner) {
-    banner.style.setProperty('--seat-c', `var(--seat-${SEAT_COLOURS[activeSeat % SEAT_COLOURS.length]})`);
+    // The banner is in the acting seat's own colour — never gold, even when it is you.
+    banner.style.setProperty('--seat-c', `var(--seat-${SEAT_COLOURS[facts.seat % SEAT_COLOURS.length]})`);
     // 12 royals, minus the ones still in the castle, minus the one on the table: the
     // royal being fought is not cleared yet. Without the second term turn 1 read
     // "1 of 12 royals cleared" before anyone had cleared anything.
     const onTable = s.enemy ? 1 : 0;
     const cleared = Math.max(0, 12 - (s.castleCount || 0) - onTable);
     const watching = (coop.room && coop.room.watchers) || 0;
-    const hint = `turn ${s.turnNo} · ${cleared} of 12 royals cleared${watching ? ` · ${watching} watching` : ''}`;
-    const waiting = coop.room && coop.room.waitingFor;
-    const paying = s.phase === 'step4_pre' || s.phase === 'step4_discard';
-    // A Jester in co-op is a card in hand, not the solo flip. Only name a flip or a
-    // yield when the server offers one; otherwise the banner sent the player looking
-    // for a button that does not exist in this mode.
-    const legal = s.legal || [];
-    const canFlip = legal.some((a) => a.type === 'flip_jester');
-    const canYield = legal.some((a) => a.type === 'yield');
-    let turn = 'Your turn — play a card';
-    if (canFlip) turn += ', flip a Jester';
-    if (canYield) turn += canFlip ? ', or yield' : ' or yield';
-    const what = s.won
-      ? 'The castle is empty — the table won'
-      : s.lost
-        ? `The table lost${s.lostSeat !== undefined && s.lostSeat >= 0 && (coop.room && coop.room.seats || [])[s.lostSeat] ? ` — ${coop.room.seats[s.lostSeat].name} could not pay` : ''}`
-        : waiting
-          ? `Waiting for ${waiting} — the table resumes when they come back`
-          : (mine
-            ? (paying ? 'Pay the attack — discard cards from your hand' : turn)
-            : `${name} is ${paying ? 'paying' : 'playing'}`);
+    const hint = `${t('board.turn_hint', { turn: s.turnNo, cleared })}${watching ? ` · ${t('app.nav_watchers', { count: watching })}` : ''}`;
     banner.replaceChildren(
       el('span', { class: 'dot' }),
-      el('span', { text: what }),
+      el('span', { text: turnLine(facts) }),
       el('span', { class: 'hint', text: hint }),
     );
   }
@@ -1435,17 +2196,22 @@ function pushLobbyJokers() {
 function renderEnemy(s) {
   const slot = $('#enemy-card');
   slot.replaceChildren();
+  // Computed once: the royal's own mark and the badge titles read the same helper,
+  // so the board and the head row cannot disagree about the block.
+  const mark = royalImmunityMark(s);
   if (s.enemy) {
-    const card = cardElement(s.enemy, { theme: boardTheme(s), state: 'enemy' });
+    // The royal is the biggest thing on the table at first paint: eager, or a slow
+    // link shows an empty slot where the card the player must answer is.
+    const card = cardElement(s.enemy, { theme: boardTheme(s), state: 'enemy', loading: 'eager' });
     card.tabIndex = -1;
     card.setAttribute('aria-hidden', 'false');
     // The royal is a picture. Without a name the board is silent about which royal is on
     // the table for anyone reading the DOM rather than looking at it: a screen reader,
     // and every agent that plays through the DOM.
-    const hp = typeof s.enemyHealth === 'number' ? `${Math.max(0, s.enemyHealth - (s.damage || 0))} of ${s.enemyHealth} health` : '';
-    const atk = typeof s.enemyAttack === 'number' ? `${s.enemyAttack} attack` : '';
+    const hp = typeof s.enemyHealth === 'number' ? t('board.enemy_health', { left: Math.max(0, s.enemyHealth - (s.damage || 0)), total: s.enemyHealth }) : '';
+    const atk = typeof s.enemyAttack === 'number' ? t('board.enemy_attack', { attack: s.enemyAttack }) : '';
     card.setAttribute('role', 'img');
-    card.setAttribute('aria-label', `${s.enemy.label || s.enemy.id} on the table, ${[hp, atk].filter(Boolean).join(', ')}`);
+    card.setAttribute('aria-label', t('board.enemy_on_table', { royal: s.enemy.label || s.enemy.id, detail: [hp, atk].filter(Boolean).join(', ') }));
     // The royal carries the rules text a player needs to plan: open it on any width.
     // It was wired only below 560px, so a desktop player had no way to read it.
     slot.classList.add('is-inspectable');
@@ -1459,6 +2225,21 @@ function renderEnemy(s) {
     slot.tabIndex = 0;
     slot.setAttribute('role', 'button');
     slot.setAttribute('aria-label', `Inspect ${s.enemy.label || s.enemy.id}`);
+    // The royal wears its own immunity mark (B11): co-op hides the enemy head, so
+    // #immunity-badge is invisible there, and the hand cards' ⊘ is removed at the
+    // exact Jester play that breaks the block. The mark STAYS after the block lifts,
+    // struck through via power-broken, because "broken" needs a shape on the board
+    // at the moment the hand mark vanishes. The hand cards keep their own ⊘; this
+    // adds a signal, it does not move one.
+    if (mark.present) {
+      const chip = document.createElement('span');
+      chip.className = 'royal-immunity';
+      chip.classList.toggle('power-broken', mark.broken);
+      chip.setAttribute('aria-hidden', 'true');
+      chip.title = mark.title;
+      chip.textContent = '⊘';
+      card.append(chip);
+    }
     slot.append(card);
   } else {
     const empty = document.createElement('div');
@@ -1508,12 +2289,14 @@ function renderEnemy(s) {
   if (badge) {
     badge.classList.toggle('is-broken', Boolean(suit) && Boolean(s.immunityCancelled));
     badge.hidden = !suit;
+    // The titles come from royalImmunityMark — the same source the royal's own mark
+    // uses — so the badge and the mark cannot drift apart in wording.
     if (immune) {
       badge.textContent = `${suit} immune`;
-      badge.title = `${suit} suit powers are blocked; damage still counts. A Jester breaks it.`;
+      badge.title = mark.title;
     } else if (suit && s.immunityCancelled) {
       badge.textContent = 'immunity broken';
-      badge.title = `${suit} suit powers are live again.`;
+      badge.title = mark.title;
     }
   }
 }
@@ -1603,13 +2386,29 @@ function renderPiles(s) {
   if (attackPileEl) {
     if (document.body.classList.contains('is-coop')) {
       attackPileEl.classList.add('is-openable');
-      attackPileEl.onclick = () => {
+      // The pile is a button the way the discard pile above is (A5.1): a click-only
+      // pile was a pointer-only control. Same idiom - role, tab stop, Enter/Space.
+      const openPlayed = () => {
         const list = playedThisEnemy(s);
         if (list.length) openCardList(`Played against ${s.enemy ? s.enemy.label : 'this royal'}`, 'Newest last. The border is the player.', list, true);
+      };
+      attackPileEl.onclick = openPlayed;
+      attackPileEl.setAttribute('role', 'button');
+      attackPileEl.tabIndex = 0;
+      attackPileEl.setAttribute('aria-label', `Played against ${s.enemy ? s.enemy.label : 'this royal'}, open the list`);
+      attackPileEl.onkeydown = (ev) => {
+        if (ev.key === 'Enter' || ev.key === ' ') {
+          ev.preventDefault();
+          openPlayed();
+        }
       };
     } else {
       attackPileEl.classList.remove('is-openable');
       attackPileEl.onclick = null;
+      attackPileEl.onkeydown = null;
+      attackPileEl.removeAttribute('role');
+      attackPileEl.removeAttribute('tabindex');
+      attackPileEl.removeAttribute('aria-label');
     }
   }
   const allPlayed = s.attackArea || [];
@@ -1816,7 +2615,8 @@ function renderHand(s) {
     ? s.enemy.suit : null;
   cards.forEach((c, i) => {
     const selected = app.selected.has(c.id);
-    const el = cardElement(c, { theme: boardTheme(s), selected, jokers: tableJokers(s) });
+    // The hand is what the player reads first, so its faces are not deferred.
+    const el = cardElement(c, { theme: boardTheme(s), selected, jokers: tableJokers(s), loading: 'eager' });
     if (blockedSuit && c.suit === blockedSuit) {
       el.classList.add('is-power-blocked');
       el.title = `${blockedSuit} power is blocked by this royal`;
@@ -1828,6 +2628,9 @@ function renderHand(s) {
       el.append(mark);
     }
     el.dataset.focusKey = `card:${c.id}`;
+    // The lesson strip outlines the scripted cards by id; one attribute is cheaper than
+    // a second pass over the hand looking cards up.
+    el.dataset.cardId = c.id;
     el.style.setProperty('--i', String(i));
     el.style.setProperty('--n', String(n));
     const spread = n > 1 ? Math.min(8, 2 * (n - 1)) : 0;
@@ -1909,8 +2712,20 @@ function renderActionbar(s) {
   const confirm = $('#btn-confirm');
   const jester = $('#btn-jester');
   const yieldBtn = $('#btn-yield');
-  const deselect = $('#btn-deselect');
   renderSeatChoice(s);
+
+  // A finished game has nothing to play. The primary control becomes the way out, because the one thing
+  // a player wants at "you won" is the menu -- and leaving a finished game abandons nothing.
+  if (s && (s.phase === 'won' || s.phase === 'lost') && !coop.code) {
+    app.primary = 'menu';
+    confirm.textContent = 'Main menu';
+    confirm.disabled = false;
+    // Marked so the finished-board stylesheet keeps this one control live while the rest of the bar is inert.
+    jester.hidden = true;
+    yieldBtn.hidden = true;
+    return;
+  }
+  app.primary = 'action';
 
   // A seat that does not hold the turn may read and select its cards, but it can
   // never play one: the server would refuse, and a live button that refuses is worse
@@ -1924,8 +2739,6 @@ function renderActionbar(s) {
     confirm.disabled = true;
     jester.hidden = true;
     yieldBtn.hidden = true;
-    deselect.disabled = app.selected.size === 0;
-    deselect.textContent = app.selected.size > 0 ? `Deselect (${app.selected.size})` : 'Deselect';
     return;
   }
 
@@ -1984,9 +2797,6 @@ function renderActionbar(s) {
       confirm.disabled = true;
     }
   }
-  deselect.disabled = app.selected.size === 0;
-  deselect.textContent = app.selected.size > 0 ? `Deselect (${app.selected.size})` : 'Deselect';
-  void canYield;
 }
 
 function describePlay(play, s) {
@@ -2213,6 +3023,14 @@ function matchPay(s, legal) {
 async function confirmSelection() {
   const s = app.state;
   if (!s) return;
+  // The primary control is the way out once the game is over.
+  if (app.primary === 'menu') {
+    await abandonGame();
+    return;
+  }
+  // A tour stop is narration: it asks for a read and a Next, never a card. A play pressed during one is
+  // off-script, so the board refuses it here rather than posting an action the script would reject.
+  if (lessonTourStop()) return;
   const legal = s.legal || [];
   const play = matchPlay(s, legal);
   if (play) {
@@ -2222,7 +3040,7 @@ async function confirmSelection() {
   }
   const pay = matchPay(s, legal);
   if (pay) {
-    app.audio.play('discard');
+    app.audio.play('suffer');
     app.selected.clear();
     await act({ type: 'pay_damage', cardIds: pay.cardIds });
     return;
@@ -2234,25 +3052,57 @@ async function confirmSelection() {
 
 // ---------------------------------------------------------------- events
 
-const SOUND_FOR_EVENT = {
-  play: 'play',
-  draw: 'draw',
+// The board's event types, translated to the canonical twenty: the vocabulary is written
+// down once, in audio-cues.js's EVENTS, and this map is built from it rather than retyping
+// the list. Fifteen names are spelled the same on both sides; `hearts` is the suit-power
+// event whose cue the vocabulary calls `heal`. A type the board emits with no cue of its
+// own - choose_next_seat, host_change - finds no key here and stays silent, which is the
+// answer 1.1.1 gave it too.
+//
+// Three of the canonical names have no board event type behind them: `combo` and
+// `leaderboard` are played from this module at the moment they happen, and `damage_double`
+// has nothing to map from - the engine logs one `damage` carrying the doubled amount, and
+// 1.1.1 had no double-damage cue either (PLAN-1.1.2-AUDIO 1).
+const SOUND_FOR_EVENT = Object.freeze({
+  ...Object.fromEntries(EVENTS.map((event) => [event, event])),
   hearts: 'heal',
-  damage: 'damage',
-  shield: 'shield',
-  defeat: 'defeat',
-  recruit: 'reveal',
-  suffer: 'discard',
-  enemy_attack: 'enemy_attack',
-  jester_flip: 'jester',
-  turn_end: 'turn',
-  yield: 'ui',
-  win: 'victory',
-  tier: 'tier',
-  lose: 'defeat',
-  enemy_reveal: 'reveal',
-  setup: 'deal',
-};
+});
+
+// The suit-power cues: hearts -> heal, diamonds -> draw, spades -> shield, clubs -> damage.
+// One play resolves several powers at once (a two-card combo of a heart and a club heals
+// and doubles), and starting them on one instant is a thump rather than a sequence, so
+// they are spaced by the set's own suitDelayMs and keep the server's order. Nothing else
+// is staggered: a royal falling or arriving fires when it fires.
+const SUIT_CUES = new Set(['heal', 'draw', 'shield', 'damage']);
+
+// The end sheet's music is not a board cue: win and lose are full tracks (or, in classic,
+// short cues) owned by the result sheet, so they go to the AudioManager's stinger bus
+// rather than the voice ceiling (D-109, corrected).
+const END_TRACKS = new Set(['win', 'lose']);
+
+// queueCues plays one frame's cues and answers when the frame's last suit cue starts, so
+// the combo can be scheduled after the cards it belongs to. A set that carries no
+// suitDelayMs - classic - spaces by 0, which is the old stack exactly.
+function queueCues(events) {
+  const { suitDelayMs } = app.audio.cueTiming();
+  let when = 0;
+  for (const ev of events) {
+    const cue = SOUND_FOR_EVENT[ev.type];
+    if (!cue) continue;
+    if (END_TRACKS.has(cue)) {
+      // The same instant as before: only the bus and the ownership changed.
+      app.audio.playEndStinger(cue);
+      continue;
+    }
+    if (!SUIT_CUES.has(cue)) {
+      app.audio.play(cue);
+      continue;
+    }
+    app.audio.playAt(cue, when);
+    when += suitDelayMs;
+  }
+  return when;
+}
 
 function animateEvents(events) {
   if (!events || events.length === 0) return;
@@ -2264,12 +3114,13 @@ function animateEvents(events) {
       if (item.royal) queueTableReveal(item);
     }
   }
-  const off = app.prefs.animations === 'off';
+  const after = queueCues(events);
+  // A combo is pitched by the card count and lands after the last card cue in the frame
+  // rather than on top of it.
+  const combo = events.find((ev) => ev.type === 'play' && ev.cards && ev.cards.length > 1);
+  if (combo) app.audio.playCombo(combo.cards.length, after);
+  if (app.prefs.animations === 'off') return;
   for (const ev of events) {
-    const sound = SOUND_FOR_EVENT[ev.type];
-    if (sound) app.audio.play(sound);
-    if (ev.type === 'play' && ev.cards && ev.cards.length > 1) app.audio.play('combo');
-    if (off) continue;
     const label = eventLabel(ev);
     if (label) toast(label);
   }
@@ -2353,9 +3204,10 @@ function cardChip(id) {
   return chip;
 }
 
-// fillCards replaces a node's children with card chips separated by spaces.
-function fillCards(node, ids) {
-  node.replaceChildren();
+// appendCards writes card chips into a node, separated by spaces. It appends: a
+// history row is drawn prefix first, and the replaceChildren this helper used to do
+// wiped the words in front of the cards (T1.6).
+function appendCards(node, ids) {
   (ids || []).forEach((id, i) => {
     if (i > 0) node.append(document.createTextNode(' '));
     node.append(cardChip(id));
@@ -2386,8 +3238,14 @@ function seatMeta(s, seat) {
 
 let historyEscape = null;
 
+// handOffRoom is the seat book both history renderers use: the drawer and the Copy
+// button must name the same bots. A solo table has no room and cannot hand a kill on.
+function handOffRoom(s) {
+  return coop.room && coop.room.seats && coop.room.seats.length ? coop.room : { seats: (s && s.players) || [] };
+}
+
 function renderHistory(s) {
-  if (!s) return;
+  s = s || {};
   const list = $('#history-list');
   // Re-rendering the whole log must not re-announce every old move: keep the
   // region quiet while it is rebuilt, then restore it for the next addition.
@@ -2406,6 +3264,10 @@ function renderHistory(s) {
   const actors = attributeSeats(s.log || []);
   const attributed = new Map();
   (s.log || []).forEach((ev, i) => attributed.set(ev, actors[i]));
+  // The hand-off line (A7) rides under the play it explains, so it is worked out once for
+  // the whole log and looked up per row. The room's seat book is what marks a bot seat; a
+  // solo table has no room and one seat, and can never hand a kill on.
+  const handOffs = handOffNotes(s.log || [], handOffRoom(s));
 
   let current = null;
   let groupList = null;
@@ -2444,17 +3306,16 @@ function renderHistory(s) {
     li.append(el('span', { class: 'ev-mark', text: HISTORY_MARK[ev.type] || '·', 'aria-hidden': 'true' }));
     const body = el('span');
     const textNode = el('span');
-    if (entry.cards && entry.cards.length) {
-      const parts = String(entry.text).split('{cards}');
-      parts.forEach((part, i) => {
-        if (i > 0) fillCards(textNode, entry.cards);
-        if (part) textNode.append(document.createTextNode(part));
-      });
-    } else {
-      textNode.textContent = entry.text;
+    // Append the row's runs in order: the words before the placeholder, then the
+    // card chips, then the rest. Nothing in this loop may replace the row (T1.6).
+    for (const part of historyRowParts(entry)) {
+      if (part.cards) appendCards(textNode, part.cards);
+      else textNode.append(document.createTextNode(part.text));
     }
     body.append(textNode);
     if (entry.impact) body.append(el('span', { class: 'ev-impact', text: ` — ${entry.impact}` }));
+    const handOff = handOffs.get(ev);
+    if (handOff) body.append(el('span', { class: 'hist-left-to', text: handOff.text }));
     li.append(body);
     // The seat dot closes the line, in the same colour as that player's rail chip.
     if (multi && typeof actor === 'number') {
@@ -2475,6 +3336,7 @@ function historyAsText() {
   if (!s) return '';
   const lines = [];
   let turn = null;
+  const handOffs = handOffNotes(s.log || [], handOffRoom(s));
   for (const ev of (s.log || [])) {
     if (ev.type === 'turn_end') continue;
     const entry = historyEntry(ev, s);
@@ -2489,7 +3351,15 @@ function historyAsText() {
     const filled = entry.cards && entry.cards.length
       ? String(entry.text).split('{cards}').join(entry.cards.map((id) => cardLabel(id)).join(' '))
       : String(entry.text).split('{cards}').join('');
-    lines.push(`  ${filled}${entry.impact ? ` — ${entry.impact}` : ''}`);
+    // A pasted log carried no seat on a play row, so it named the finisher but not the
+    // player who left (Group 0 #8, T1.1 claim D3). The drawer has a seat column; plain text
+    // has none, so the seat is prefixed here and only here.
+    const seatTag = (s.numPlayers || 1) > 1 && typeof ev.seat === 'number' ? `${historySeat(s, ev.seat)} ` : '';
+    lines.push(`  ${seatTag}${filled}${entry.impact ? ` — ${entry.impact}` : ''}`);
+    // The drawer prints the hand-off as a block under the play it explains; Copy has no
+    // CSS, so it gets the same line indented one level further.
+    const handOff = handOffs.get(ev);
+    if (handOff) lines.push(`    ${handOff.text}`);
   }
   const head = s.enemy ? `Regicide — turn ${s.turnNo}, enemy ${cardLabel(s.enemy.id)}` : `Regicide — turn ${s.turnNo}`;
   return `${head}\n${lines.join('\n').trim()}`;
@@ -2547,20 +3417,38 @@ function closeHistory() {
 
 // ---------------------------------------------------------------- overlays
 
-let overlayKeyHandler = null;
 let overlayOpener = null;
+// The open sheet's cancel hook (settings restore). Set by overlay(), consumed once by
+// whichever exit fires first: closeOverlay() (Cancel button, backdrop-click fallback)
+// or the dialog's native close event (Escape, closedby).
+let overlayOnCancel = null;
 
 function closeOverlay() {
   hideTip();
+  // The phone's only menu opener reports its own state; without this it says "collapsed"
+  // while the sheet is open, which is a lie a screen reader repeats.
+  const opener = $('#btn-nav');
+  if (opener) opener.setAttribute('aria-expanded', 'false');
   const root = $('#overlay-root');
-  root.replaceChildren();
-  document.body.style.overflow = '';
-  // The Escape handler is registered per overlay; every close path must drop it,
-  // otherwise backdrop clicks and button closes leak a listener each time.
-  if (overlayKeyHandler) {
-    document.removeEventListener('keydown', overlayKeyHandler);
-    overlayKeyHandler = null;
+  const dialog = root.querySelector('dialog');
+  // The result track belongs to the end sheet; any exit from it is its stop.
+  if (dialog && dialog.id === 'end-sheet') app.audio.stopEndStinger();
+  // Close AND remove, synchronously. The `close` event is queued, so leaving the dialog
+  // in the document until it fires made "closed" mean "closed later": the ui smoke's
+  // ui.tapSelectsNoSheet asserted an empty overlay root on the next statement and saw the
+  // dialog still there. Anything that closes a sheet and then looks is entitled to
+  // synchronous truth.
+  if (dialog) {
+    if (dialog.open) dialog.close();
+    root.replaceChildren();
   }
+  // The cancel hook runs here as well as on the native close event: this close is
+  // synchronous, so the queued event finds the dialog already out of the root and
+  // bails (see overlay) — without this, the Cancel button and Escape would disagree
+  // about what a cancel restores.
+  const cancel = overlayOnCancel;
+  overlayOnCancel = null;
+  if (cancel) cancel();
   // Return focus to whatever opened the sheet.
   if (overlayOpener && document.contains(overlayOpener) && typeof overlayOpener.focus === 'function') {
     overlayOpener.focus({ preventScroll: true });
@@ -2568,78 +3456,83 @@ function closeOverlay() {
   overlayOpener = null;
 }
 
-// focusables lists the tabbable controls inside a container, in DOM order.
-function focusables(root) {
-  // summary is here because a <details> disclosure is a real control: without it the
-  // modal's Tab trap skipped the end sheet's Log & replay group entirely (0.9.8).
-  return [...root.querySelectorAll('button, summary, input, select, textarea, a[href], [tabindex]:not([tabindex="-1"])')]
-    .filter((n) => !n.disabled && n.offsetParent !== null);
-}
-
-function overlay(id, build, openerSelector = null) {
+function overlay(id, build, openerSelector = null, onCancel = null) {
   // Capture the opener first: everything below moves focus into the dialog.
-  // Remember where to put the cursor back: the focused control, or the top-bar
-  // button that opened this sheet (a re-render may have moved focus to <body>).
   overlayOpener = document.activeElement && document.activeElement !== document.body
     ? document.activeElement
     : (openerSelector ? document.querySelector(openerSelector) : null);
+  // The hook rides with the sheet it belongs to: opening a new sheet discards the
+  // previous one's hook along with the previous sheet.
+  overlayOnCancel = onCancel;
   const root = $('#overlay-root');
-  root.replaceChildren();
-  const wrap = document.createElement('div');
-  wrap.className = 'overlay';
-  wrap.id = id;
-  wrap.addEventListener('click', (ev) => {
-    if (ev.target === wrap) closeOverlay();
-  });
+  // Close any sheet already open before replacing it: a removed-but-open dialog stays in
+  // the top layer until it is closed, and opening a second one over it is how a table ends
+  // up with a dead sheet it cannot dismiss.
+  const previous = root.querySelector('dialog');
+  if (previous) {
+    // A sheet replacing the result sheet takes the result track with it. Rebuilding the
+    // result sheet itself is the same sheet, and its track keeps playing.
+    if (previous.id === 'end-sheet' && id !== 'end-sheet') app.audio.stopEndStinger();
+    if (previous.open) previous.close();
+    root.replaceChildren();
+  } else {
+    root.replaceChildren();
+  }
+  const dialog = document.createElement('dialog');
+  dialog.id = id;
+  dialog.setAttribute('closedby', 'any');
   const sheet = document.createElement('div');
   sheet.className = 'sheet';
-  sheet.setAttribute('role', 'dialog');
-  sheet.setAttribute('aria-modal', 'true');
   sheet.append(build(sheet));
-  // A dialog is announced with its title: promote the builder's first heading.
+  // Backdrop (light) dismiss: a click that lands on the dialog element itself
+  // (the backdrop area) closes; a click inside the sheet does not.
+  dialog.addEventListener('click', (ev) => {
+    if (ev.target === dialog) closeOverlay();
+  });
+  // Cleanup + focus restore run exactly once when the dialog closes (Esc,
+  // backdrop, closedby, or programmatic closeOverlay). Guard against a stale
+  // handler firing after a newer sheet has replaced this one in the root.
+  dialog.addEventListener('close', () => {
+    if (!root.contains(dialog)) return;
+    // Escape and closedby close natively, without closeOverlay: the result track stops
+    // here too.
+    if (dialog.id === 'end-sheet') app.audio.stopEndStinger();
+    root.replaceChildren();
+    // Escape and closedby close the dialog natively, so their cancel runs here; a
+    // programmatic closeOverlay() has already run it (and nulled the hook).
+    const cancel = overlayOnCancel;
+    overlayOnCancel = null;
+    if (cancel) cancel();
+    if (overlayOpener && document.contains(overlayOpener) && typeof overlayOpener.focus === 'function') {
+      overlayOpener.focus({ preventScroll: true });
+    }
+    overlayOpener = null;
+  }, { once: true });
+  dialog.append(sheet);
+  root.append(dialog);
+  dialog.showModal();
+  // Focus order on open: a form field if the sheet has one, otherwise the title
+  // (with preventScroll so a long sheet does not scroll its title off-screen),
+  // otherwise the first control.
+  // A native <dialog> carries role=dialog and modality implicitly, but no accessible
+  // NAME: without this the sheet is announced as just "dialog". The heading is the name,
+  // so point aria-labelledby at it (the to-do's "drop the aria attributes" means role and
+  // aria-modal, which are now wrong to set, not the name).
   const heading = sheet.querySelector('h2, h3');
   if (heading) {
     if (!heading.id) heading.id = `${id}-title`;
-    sheet.setAttribute('aria-labelledby', heading.id);
+    dialog.setAttribute('aria-labelledby', heading.id);
   }
-  wrap.append(sheet);
-  root.append(wrap);
-  document.body.style.overflow = 'hidden';
-  // Focus order on open: a form field if the sheet has one (the player is about to
-  // type), otherwise the title. Focusing the first Button in a long sheet (the
-  // leaderboard's Close) scrolled the whole dialog to the bottom and hid the title.
   const field = sheet.querySelector('input, select, textarea');
   const focusable = sheet.querySelector('button, input, select, a, [tabindex]');
   if (field) field.focus();
   else if (heading) {
     heading.tabIndex = -1;
     heading.focus({ preventScroll: true });
-    sheet.scrollTop = 0;
   } else if (focusable) focusable.focus();
-  overlayKeyHandler = (ev) => {
-    if (ev.key === 'Escape') {
-      closeOverlay();
-      return;
-    }
-    // Keep Tab inside the dialog: a modal with a reachable background is a
-    // keyboard trap in reverse.
-    if (ev.key !== 'Tab') return;
-    const items = focusables(sheet);
-    if (items.length === 0) return;
-    const first = items[0];
-    const last = items[items.length - 1];
-    if (ev.shiftKey && document.activeElement === first) {
-      ev.preventDefault();
-      last.focus();
-    } else if (!ev.shiftKey && document.activeElement === last) {
-      ev.preventDefault();
-      first.focus();
-    }
-  };
-  document.addEventListener('keydown', overlayKeyHandler);
+  sheet.scrollTop = 0;
   return sheet;
 }
-
 function el(tag, attrs = {}, ...children) {
   const node = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs)) {
@@ -2682,30 +3575,37 @@ function pillGroup(current, options, onPick) {
 // openNav is the phone menu: the top bar collapses to one button so the board
 // keeps the screen.
 function openNav() {
+  const opener = $('#btn-nav');
+  if (opener) opener.setAttribute('aria-expanded', 'true');
   const inRoom = Boolean(coop.code);
   const items = [];
-  // Solo-only doors are not offered at a table: a leaderboard entry needs a solo
-  // session, and "restart run" restarts a run this tab does not have (F-14).
-  // The desktop Menu is now reachable from the setup screen too, so key the run-only
-  // doors on a live run, not on the button's visibility.
-  items.push(['History', () => toggleHistory(true)]);
-  items.push(['Rules', openRules]);
-  items.push(['Watch the video tutorial', () => {
-    window.open('https://www.youtube.com/watch?v=gfVkRaT9ZkY', '_blank', 'noopener');
-  }]);
-  if (!inRoom) items.push(['Leaderboard', openLeaderboard]);
-  items.push(['Settings', openSettings]);
-  // A player who wants out must be able to say so, and the server must hear it: the
-  // tab that just hid the board left its chair occupied for minutes (notes 2 and 12).
-  if (coop.code && coop.watchId) items.push(['Stop watching', stopWatchingAndLeave]);
-  else if (coop.code) items.push(['Leave the table', leaveTableAndMenu]);
-  // Credits are a legal notice, not a feature: they live here, off the main menu.
-  items.push(['Credits & asset sources', openCredits]);
-  // The exits are grouped last, the same pattern the end sheet uses: both discard
-  // the run, and a first-position "abandon" on a small row was a mis-tap away from
-  // the doors people actually open (0.9.9 panel).
-  if (!inRoom && app.state) items.push(['Restart run', () => restartGame()]);
-  if (!inRoom && app.state) items.push(['Main menu (abandon run)', () => abandonGame()]);
+  const isHome = !inRoom && !app.state;
+  if (isHome) {
+    if (account.enabled) {
+      items.push([account.signedIn ? `Signed in as ${account.name}` : 'Sign In', () => { closeOverlay(); openSignIn(); }]);
+    }
+    items.push([t('app.nav_rules'), openRules]);
+    items.push([t('app.nav_tutorial'), () => { closeOverlay(); openTutorialSheet(); }]);
+    items.push([t('app.nav_leaderboard'), openLeaderboard]);
+    items.push([t('app.nav_settings'), openSettings]);
+    items.push([t('app.nav_credits'), openCredits]);
+  } else {
+    if (!inRoom && app.state) {
+      const over = app.state.phase === 'won' || app.state.phase === 'lost';
+      // Once the game is over the item is just the way home: "(Abandon Run)" would be a lie.
+      items.push(over
+        ? [t('app.nav_main_menu'), () => abandonGame()]
+        : [t('app.nav_abandon'), () => confirmAbandon()]);
+    }
+    if (!inRoom && app.state) items.push([t('app.nav_restart'), () => restartGame()]);
+    items.push([t('app.nav_history'), () => toggleHistory(true)]);
+    items.push([t('app.nav_rules'), openRules]);
+    items.push([t('app.nav_settings'), openSettings]);
+    items.push([t('app.nav_credits'), openCredits]);
+    if (coop.code && coop.watchId) items.push([t('app.nav_stop_watching'), stopWatchingAndLeave]);
+    else if (coop.code) items.push([t('app.nav_leave_table'), leaveTableAndMenu]);
+  }
+
   overlay('nav-sheet', () => {
     const frag = document.createDocumentFragment();
     if (coop.code) {
@@ -2713,20 +3613,20 @@ function openNav() {
       code.append(el('span', { class: 'nav-room-code', text: coop.room ? coop.room.code : coop.code }));
       code.append(el('span', {
         class: 'nav-room-label',
-        text: coop.watchId ? 'watching' : 'room code',
+        text: coop.watchId ? t('app.mode_watching') : t('app.room_code'),
       }));
       // Copy is the whole point of showing it: you read it out, or you paste the link.
       code.append(el('button', {
         type: 'button',
         class: 'ghost small',
-        text: 'Copy invite',
+        text: t('app.nav_copy_invite'),
         onclick: async () => {
           const url = `${location.origin}/?room=${coop.code}`;
           try {
             if (!(await copyToClipboard(url))) {
-              toast('Link ready — copy it from the box below');
+              toast(t('app.nav_link_ready'));
             }
-            toast('Invite link copied');
+            toast(t('app.nav_invite_copied'));
           } catch {
             toast(url);
           }
@@ -2740,7 +3640,7 @@ function openNav() {
       const watchNames = (coop.room && coop.room.watchNames) || [];
       if (watchNames.length > 0) {
         const box = el('div', { class: 'nav-table nav-watchers' });
-        box.append(el('h2', { text: watchNames.length === 1 ? '1 watching' : `${watchNames.length} watching` }));
+        box.append(el('h2', { text: t('app.nav_watchers', { count: watchNames.length }) }));
         const list = el('ul', { class: 'nav-watcher-list' });
         for (const name of watchNames) list.append(el('li', { text: name }));
         box.append(list);
@@ -2749,14 +3649,14 @@ function openNav() {
     }
     if (coop.code && isHost() && coop.room) {
       const box = el('div', { class: 'nav-table' });
-      box.append(el('h2', { text: 'The table' }));
+      box.append(el('h2', { text: t('app.nav_the_table') }));
       // Handing the crown over only makes sense to a seat that is here: an away seat
       // cannot use the menu it inherits. (The button used to live in the away loop with a
       // !seat.away condition, so it could never render at all.)
       const present = (coop.room.seats || []).filter((x) => !x.away && !x.bot && x.seat !== coop.seat);
       if (present.length) {
         const row = el('div', { class: 'nav-handover' });
-        row.append(el('span', { class: 'hint', text: 'Hand the crown to: ' }));
+        row.append(el('span', { class: 'hint', text: t('app.nav_hand_crown_to') }));
         for (const seat of present) {
           row.append(el('button', {
             type: 'button',
@@ -2768,9 +3668,9 @@ function openNav() {
                 closeOverlay();
                 startUpdates(() => renderRoomScreen());
                 renderRoomScreen();
-                toast(`${seat.name} is the host now`);
+                toast(t('app.nav_crown_handed', { name: seat.name }));
               } catch (err) {
-                toast(err.message || 'Could not hand over the crown');
+                toast(err.message || t('error.could_not_hand_over_crown'));
               }
             },
           }));
@@ -2788,17 +3688,17 @@ function openNav() {
         row.append(el('button', {
           type: 'button',
           class: 'ghost small nav-danger',
-          text: 'Kick',
-          title: 'The seat stays and is left to a bot when bot fill is on',
+          text: t('app.nav_kick'),
+          title: t('app.nav_kick_seated_title'),
           onclick: async () => {
             try {
               await kickSeat(seat.seat);
               closeOverlay();
               startUpdates(() => renderRoomScreen());
               renderRoomScreen();
-              toast(`${seat.name} is out of the game`);
+              toast(t('app.nav_seat_out', { name: seat.name }));
             } catch (err) {
-              toast(err.message || 'Could not remove that seat');
+              toast(err.message || t('error.could_not_remove_seat'));
             }
           },
         }));
@@ -2808,27 +3708,28 @@ function openNav() {
       // "away", and the old filter only listed away seats, so they could not be reached.
       const away = (coop.room.seats || []).filter((x) => (x.away || x.left || x.bot) && x.seat !== coop.seat);
       if (coop.room.waitingFor) {
-        box.append(el('p', { class: 'hint', text: `Waiting for ${coop.room.waitingFor}. The table resumes the moment their dot moves.` }));
+        box.append(el('p', { class: 'hint', text: t('app.nav_waiting_for_seat', { name: coop.room.waitingFor }) }));
       }
       for (const seat of away) {
         const row = el('div', { class: 'nav-table-row' });
-        const label = seat.left ? 'left' : (seat.bot ? 'bot' : `away ${formatDuration(seat.idleSeconds || 0)}`);
+        const label = seat.left ? t('app.nav_seat_left')
+          : (seat.bot ? t('app.nav_seat_bot') : t('app.nav_seat_away', { duration: formatDuration(seat.idleSeconds || 0) }));
         row.append(el('span', { text: `${seat.name} · ${label}` }));
         row.append(el('button', {
           type: 'button',
           class: 'ghost small',
-          text: 'Link',
-          title: 'Copy a one-use invite link for this seat',
+          text: t('app.nav_link'),
+          title: t('app.nav_link_title'),
           onclick: async () => {
             try {
               const res = await invite(seat.seat);
               const link = `${location.origin}${res.link}`;
               if (!(await copyToClipboard(link))) {
-                toast('Link ready — copy it from the box below');
+                toast(t('app.nav_link_ready'));
               }
-              toast('One-use link copied — it expires in ten minutes');
+              toast(t('app.nav_one_use_link_copied'));
             } catch (err) {
-              toast(err.message || 'Could not make a link');
+              toast(err.message || t('error.could_not_make_link'));
             }
           },
         }));
@@ -2836,17 +3737,17 @@ function openNav() {
           row.append(el('button', {
             type: 'button',
             class: 'ghost small',
-            text: 'Bot',
-            title: 'The bot plays this seat until the player comes back',
+            text: t('app.nav_bot'),
+            title: t('app.nav_bot_title'),
             onclick: async () => {
               try {
                 await setBotSeat(seat.seat, true);
                 closeOverlay();
                 startUpdates(() => renderRoomScreen());
                 renderRoomScreen();
-                toast(`${seat.name} is played by a bot`);
+                toast(t('app.nav_seat_now_bot', { name: seat.name }));
               } catch (err) {
-                toast(err.message || 'Could not hand the seat over');
+                toast(err.message || t('error.could_not_hand_seat_over'));
               }
             },
           }));
@@ -2855,8 +3756,8 @@ function openNav() {
           row.append(el('button', {
             type: 'button',
             class: 'ghost small',
-            text: 'Release',
-            title: 'Release the bot; the seat goes back to its player',
+            text: t('app.nav_release'),
+            title: t('app.nav_release_title'),
             onclick: async () => {
               try {
                 await setBotSeat(seat.seat, false);
@@ -2864,7 +3765,7 @@ function openNav() {
                 startUpdates(() => renderRoomScreen());
                 renderRoomScreen();
               } catch (err) {
-                toast(err.message || 'Could not take the seat back');
+                toast(err.message || t('error.could_not_take_seat_back'));
               }
             },
           }));
@@ -2877,17 +3778,17 @@ function openNav() {
         row.append(el('button', {
           type: 'button',
           class: 'ghost small nav-danger',
-          text: 'Kick',
-          title: 'Take the seat away from this player',
+          text: t('app.nav_kick'),
+          title: t('app.nav_kick_away_title'),
           onclick: async () => {
             try {
               await kickSeat(seat.seat);
               closeOverlay();
               startUpdates(() => renderRoomScreen());
               renderRoomScreen();
-              toast(`${seat.name} is out of the game`);
+              toast(t('app.nav_seat_out', { name: seat.name }));
             } catch (err) {
-              toast(err.message || 'Could not remove that seat');
+              toast(err.message || t('error.could_not_remove_seat'));
             }
           },
         }));
@@ -2895,17 +3796,17 @@ function openNav() {
           row.append(el('button', {
             type: 'button',
             class: 'ghost small',
-            text: 'Cover',
-            title: 'Play this seat from this tab',
+            text: t('app.nav_cover'),
+            title: t('app.nav_cover_title'),
             onclick: async () => {
               try {
                 await takeSeat(seat.seat);
                 closeOverlay();
                 startUpdates(() => renderRoomScreen());
                 renderRoomScreen();
-                toast(`You are now ${seat.name}`);
+                toast(t('app.nav_now_playing', { name: seat.name }));
               } catch (err) {
-                toast(err.message || 'Could not take the seat');
+                toast(err.message || t('error.could_not_take_seat'));
               }
             },
           }));
@@ -2913,19 +3814,21 @@ function openNav() {
         box.append(row);
       }
       if (away.length === 0 && seated.length === 0 && !coop.room.waitingFor) {
-        box.append(el('p', { class: 'hint', text: 'Everyone is here.' }));
+        box.append(el('p', { class: 'hint', text: t('app.nav_everyone_here') }));
       }
       box.append(el('button', {
         type: 'button',
         class: 'ghost small nav-danger',
-        text: 'Close the table for everyone',
+        text: t('app.nav_close_table'),
         onclick: async () => {
           try {
             await closeTable();
+            // The server cancelled the room; the credential is useless with it.
+            clearRoom(ROOM_GONE);
             closeOverlay();
             showSetup();
           } catch (err) {
-            toast(err.message || 'Could not close the table');
+            toast(err.message || t('error.could_not_close_table'));
           }
         },
       }));
@@ -2938,30 +3841,35 @@ function openNav() {
       const own = returnSeat();
       const mine = (coop.room.seats || []).find((x) => own && x.seat === own.seat);
       const box = el('div', { class: 'nav-table' });
-      box.append(el('h2', { text: 'Covering a seat' }));
+      box.append(el('h2', { text: t('app.nav_covering_seat') }));
       box.append(el('p', {
         class: 'hint',
-        text: mine ? `You are playing ${mine.name}. Your own seat is ${coop.room.seats.find((x) => x.seat === own.seat) ? 'still yours' : 'waiting'}.` : 'You are playing another seat.',
+        text: mine
+          ? t('app.nav_covering_body', {
+            name: mine.name,
+            state: coop.room.seats.find((x) => x.seat === own.seat) ? t('app.nav_seat_still_yours') : t('app.nav_seat_waiting'),
+          })
+          : t('app.nav_covering_other'),
       }));
       box.append(el('button', {
         type: 'button',
         class: 'ghost small',
-        text: 'Return to your own seat',
+        text: t('app.nav_return_to_seat'),
         onclick: async () => {
           try {
             await returnToOwnSeat();
             closeOverlay();
             startUpdates(() => renderRoomScreen());
             renderRoomScreen();
-            toast('Back on your own seat');
+            toast(t('app.nav_back_on_own_seat'));
           } catch (err) {
-            toast(err.message || 'Could not return to your seat');
+            toast(err.message || t('error.could_not_return_to_seat'));
           }
         },
       }));
       frag.append(box);
     }
-    frag.append(el('h2', { text: 'Menu' }));
+    frag.append(el('h2', { text: t('app.nav_title') }));
     const list = el('div', { class: 'nav-list' });
     for (const [label, fn] of items) {
       list.append(el('button', {
@@ -3004,43 +3912,121 @@ function previewBlock(themeId, backId, jokers, className = '') {
   return wrap;
 }
 
+// The names the language row offers, each in its own words. `en-XA` is the generated
+// pseudo-locale, so it is labelled as what it is rather than as a language: picking it is a
+// coverage audit - accented, padded text is extracted, plain English is not.
+const LOCALE_LABELS = { en: 'English', 'en-XA': 'Pseudo-English (XA)' };
+
 function openSettings() {
   // Visual settings preview live and are reverted on Cancel; rule options only
   // apply to the next run (a session's rules are frozen once it starts).
-  const original = { theme: app.prefs.theme, back: app.prefs.back, jokers: [...app.prefs.jokers], jokersPicked: app.prefs.jokersPicked };
+  const original = { theme: app.prefs.theme, felt: app.prefs.felt, back: app.prefs.back, jokers: [...app.prefs.jokers], jokersPicked: app.prefs.jokersPicked, tableDeck: app.prefs.tableDeck, music: app.prefs.music, sound: app.prefs.sound, volume: app.prefs.volume, lang: app.prefs.lang };
   const draft = { ...app.prefs, rules: { ...app.prefs.rules } };
+  // The Sound block's one reconciliation, shared by the draft controls and the cancel
+  // restore so the three exits cannot land somewhere a Save would not: the playlist plays
+  // only when the switch is on, sound effects are on and the screen under the sheet owns
+  // music (D-109: the home screen and the waiting room, never a board - §3.4's "turning it
+  // on starts the playlist" read literally would put a track over a run). The playlist is
+  // the manifest's root block, so the switch starts it at the track it stopped on.
+  const applySound = (music, sound) => {
+    if (music && sound && screenOwnsMusic) app.audio.startMenuMusic();
+    else app.audio.stopMenuMusic();
+  };
+  // The three exits agree (ruling 2026-11-30): the Cancel button, Escape and a
+  // backdrop click are all "cancel", and a cancel restores every choice Save
+  // would have kept — including "card set at other tables", which used to persist
+  // on change while the rest restored only through the Cancel button.
+  let saved = false;
+  const restoreOnCancel = () => {
+    if (saved) return;
+    app.prefs.theme = original.theme;
+    app.prefs.felt = original.felt;
+    // The language previews live as well, so it is part of what a cancel puts back - and
+    // the pref, the active catalogue and `<html lang>` move together, because a cancel that
+    // left the app reading in en-XA while storage still said `en` is the disagreement the
+    // 2026-11-30 three-exit ruling exists to prevent.
+    app.prefs.lang = original.lang;
+    app.prefs.back = original.back;
+    app.prefs.jokers = [...original.jokers];
+    app.prefs.jokersPicked = original.jokersPicked;
+    app.prefs.tableDeck = original.tableDeck;
+    // The Sound rows preview live too, so the playlist and the master volume are part of
+    // what a cancel puts back.
+    app.audio.setVolume(original.volume);
+    applySound(original.music, original.sound);
+    applyPrefs();
+    render();
+  };
 
   overlay('settings-sheet', (sheet) => {
     const frag = document.createDocumentFragment();
-    frag.append(el('h2', { id: 'settings-title', text: 'Settings' }));
+    // The title is painted once, here, and repainted by the language row below: the sheet is
+    // built once and a language preview does not rebuild it, so picking en-XA accents this
+    // heading at once and the rest of the sheet when it is next opened.
+    const title = el('h2', { id: 'settings-title', text: t('settings.title') });
+    frag.append(title);
+
+    // ---- language (A9.2): first, because a player who cannot read this sheet has to reach
+    // the row before the art. One button per shipped catalogue, each under its own name; the
+    // pseudo-locale is listed on purpose, so a tester can pick it and see what is still
+    // plain English on screen.
+    frag.append(el('h3', { text: t('settings.language') }));
+    const langGroup = el('div', { class: 'segmented', role: 'group', 'aria-label': t('settings.language') });
+    const langButtons = new Map();
+    for (const id of SHIPPED_LOCALES) {
+      const btn = el('button', {
+        type: 'button',
+        class: 'seg',
+        text: LOCALE_LABELS[id] || id,
+        'data-lang-id': id,
+        'aria-pressed': String(draft.lang === id),
+        onclick: () => {
+          // A preview, like the felt's: the catalogue and the document's own `lang` change on
+          // the press, and Save is what writes the preference to storage. That keeps the
+          // three exits on one restore, so neither Cancel nor Escape can leave storage and
+          // screen naming different languages. The sheet's own copy is painted at build time,
+          // so the title - the node this handler holds - is the one repainted by hand;
+          // render() below repaints the screen the sheet sits over.
+          app.prefs.lang = id;
+          draft.lang = id;
+          applyPrefs();
+          for (const [key, node] of langButtons) node.setAttribute('aria-pressed', String(key === id));
+          title.textContent = t('settings.title');
+          render();
+        },
+      });
+      langButtons.set(id, btn);
+      langGroup.append(btn);
+    }
+    frag.append(langGroup);
 
     // ---- card set
-    frag.append(el('h3', { text: 'Card set' }));
+    frag.append(el('h3', { text: t('settings.card_set') }));
     // Declared before the theme grid: its click handler re-paints the Jester slots,
     // and every handler runs after this builder has finished.
     let refreshJokerUI = () => {};
-    const themeGrid = el('div', { class: 'tile-grid theme-grid', role: 'group', 'aria-label': 'Card set' });
+    const themeGrid = el('div', { class: 'tile-grid theme-grid', role: 'group', 'aria-label': t('settings.card_set') });
     const themeTiles = new Map();
-    for (const t of themes()) {
+    for (const theme of themes()) {
       const tile = el('button', {
         type: 'button',
         class: 'tile theme-tile',
-        'aria-pressed': String(draft.theme === t.id),
-        'data-theme-id': t.id,
-        title: t.label,
+        'aria-pressed': String(draft.theme === theme.id),
+        'data-theme-id': theme.id,
+        title: theme.label,
         onclick: () => {
-          draft.theme = t.id;
-          app.prefs.theme = t.id;
+          draft.theme = theme.id;
+          app.prefs.theme = theme.id;
           app.prefs.themeExplicit = true;
           // A set brings its own back and its own Jester face until the player
           // picks another one.
-          const preferred = themeInfo(t.id).defaultBack;
+          const preferred = themeInfo(theme.id).defaultBack;
           if (preferred) {
             draft.back = preferred;
             app.prefs.back = preferred;
             backSelect.value = preferred;
           }
-          draft.jokers = jokerPairFor(t.id);
+          draft.jokers = jokerPairFor(theme.id);
           draft.jokersPicked = false;
           app.prefs.jokers = [...draft.jokers];
           app.prefs.jokersPicked = false;
@@ -3048,58 +4034,85 @@ function openSettings() {
           refreshJokerUI();
           applyPrefs();
           render();
-          for (const [id, node] of themeTiles) node.setAttribute('aria-pressed', String(id === t.id));
+          for (const [id, node] of themeTiles) node.setAttribute('aria-pressed', String(id === theme.id));
           refreshPreview();
         },
       });
       const art = el('span', { class: 'tile-art' });
       const img = document.createElement('img');
-      img.src = artUrl(t.id, 'QS');
+      img.src = artUrl(theme.id, 'QS');
       img.alt = '';
       img.loading = 'lazy';
-      if (t.pixelated) img.classList.add('is-pixelated');
+      if (theme.pixelated) img.classList.add('is-pixelated');
       art.append(img);
       // Sets that print our rule text have a blank middle, so the thumbnail gets a
       // sample line; it shows at a glance which sets explain themselves on the card.
-      if (t.hasText) art.append(el('span', { class: 'tile-sample', text: 'Queen of Spades' }));
-      tile.append(art, el('span', { class: 'tile-label', text: t.label }));
-      themeTiles.set(t.id, tile);
+      if (theme.hasText) art.append(el('span', { class: 'tile-sample', text: 'Queen of Spades' }));
+      tile.append(art, el('span', { class: 'tile-label', text: theme.label }));
+      themeTiles.set(theme.id, tile);
       themeGrid.append(tile);
     }
     frag.append(themeGrid);
 
+    // ---- table felt (D-93): two shells, applied on the click so the choice is
+    // visible without saving, and restored by Cancel like the card set.
+    frag.append(el('h3', { text: t('settings.table_felt') }));
+    const feltRow = el('div', { class: 'setting-row' });
+    const feltGroup = el('div', { class: 'segmented', role: 'group', 'aria-label': t('settings.table_felt') });
+    const feltButtons = new Map();
+    for (const [id, label] of [['cobalt', t('settings.felt_cobalt')], ['green', t('settings.felt_green')]]) {
+      const btn = el('button', {
+        type: 'button',
+        class: 'seg',
+        'data-felt-id': id,
+        'aria-pressed': String(app.prefs.felt === id),
+        onclick: () => {
+          app.prefs.felt = id;
+          draft.felt = id;
+          applyPrefs();
+          for (const [key, node] of feltButtons) node.setAttribute('aria-pressed', String(key === id));
+        },
+      });
+      btn.append(el('span', { class: 'felt-dot', 'data-felt-dot': id, 'aria-hidden': 'true' }), el('span', { text: label }));
+      feltButtons.set(id, btn);
+      feltGroup.append(btn);
+    }
+    feltRow.append(el('span', { class: 'setting-name', text: t('settings.colour') }), feltGroup);
+    frag.append(feltRow);
+    frag.append(el('p', { class: 'hint', text: t('settings.felt_hint') }));
+
     // ---- whose faces this tab draws in a room
-    frag.append(el('h3', { text: 'Card set at other tables' }));
+    frag.append(el('h3', { text: t('settings.other_tables') }));
     const viewRow = el('div', { class: 'setting-row' });
     const viewSelect = el('select', {
       id: 'settings-view-deck',
       class: 'select',
-      'aria-label': 'Card set at other tables',
+      'aria-label': t('settings.other_tables'),
       onchange: (ev) => {
+        draft.tableDeck = ev.currentTarget.value;
         app.prefs.tableDeck = ev.currentTarget.value;
-        savePrefs();
         render();
       },
     });
-    for (const [id, label] of [['table', "Use the table's set"], ['mine', 'Use my own set (this tab only)']]) {
+    for (const [id, label] of [['table', t('settings.other_tables_table')], ['mine', t('settings.other_tables_mine')]]) {
       const opt = el('option', { value: id, text: label });
       opt.selected = app.prefs.tableDeck === id;
       viewSelect.append(opt);
     }
-    viewRow.append(el('span', { class: 'setting-name', text: 'Card set at other tables' }), viewSelect);
+    viewRow.append(el('span', { class: 'setting-name', text: t('settings.other_tables') }), viewSelect);
     frag.append(viewRow);
     frag.append(el('p', {
       class: 'hint',
-      text: 'Only your view changes; the table still plays the set the host dealt.',
+      text: t('settings.other_tables_hint'),
     }));
 
     // ---- card back (a dropdown: the list is long and the preview does the work)
-    frag.append(el('h3', { text: 'Card back' }));
+    frag.append(el('h3', { text: t('settings.card_back') }));
     const backRow = el('div', { class: 'setting-row' });
     const backSelect = el('select', {
       id: 'settings-back',
       class: 'select',
-      'aria-label': 'Card back',
+      'aria-label': t('settings.card_back'),
       onchange: (ev) => {
         draft.back = ev.currentTarget.value;
         app.prefs.back = ev.currentTarget.value;
@@ -3112,18 +4125,18 @@ function openSettings() {
       opt.selected = b.id === draft.back;
       backSelect.append(opt);
     }
-    backRow.append(el('span', { class: 'setting-name', text: 'Card back' }), backSelect);
+    backRow.append(el('span', { class: 'setting-name', text: t('settings.card_back') }), backSelect);
     frag.append(backRow);
 
     // ---- Jester faces (two slots; each can be any face, or the same one twice)
-    frag.append(el('h3', { text: 'Jester faces' }));
+    frag.append(el('h3', { text: t('settings.jester_faces') }));
     frag.append(el('p', {
       class: 'hint',
-      text: 'Each Jester can show a different face. Pick a slot, then a face; the same face twice is fine.',
+      text: t('settings.jester_faces_hint'),
     }));
     let slot = 0;
     const slotButtons = [];
-    const slotsRow = el('div', { class: 'joker-slots', role: 'group', 'aria-label': 'Jester slots' });
+    const slotsRow = el('div', { class: 'joker-slots', role: 'group', 'aria-label': t('settings.jester_slots') });
     for (let i = 0; i < 2; i += 1) {
       const node = el('button', { type: 'button', class: 'joker-slot', 'data-slot': String(i) });
       const img = document.createElement('img');
@@ -3136,7 +4149,7 @@ function openSettings() {
     }
     frag.append(slotsRow);
 
-    const jokerGrid = el('div', { class: 'tile-grid joker-grid', role: 'group', 'aria-label': 'Jester faces' });
+    const jokerGrid = el('div', { class: 'tile-grid joker-grid', role: 'group', 'aria-label': t('settings.jester_faces') });
     const jokerTiles = new Map();
     for (const j of jokers()) {
       const tile = el('button', {
@@ -3182,7 +4195,9 @@ function openSettings() {
       for (let i = 0; i < 2; i += 1) {
         const info = jokerInfo(resolveJokerId(draft.theme, draft.jokers[i]));
         slotButtons[i].img.src = info.path;
-        slotButtons[i].label.textContent = `${i === 0 ? 'First' : 'Second'} Jester · ${info.label}`;
+        slotButtons[i].label.textContent = i === 0
+          ? t('settings.jester_slot_first', { name: info.label })
+          : t('settings.jester_slot_second', { name: info.label });
         slotButtons[i].node.setAttribute('aria-pressed', String(slot === i));
         slotButtons[i].node.classList.toggle('is-on', slot === i);
       }
@@ -3197,14 +4212,14 @@ function openSettings() {
     refreshJokerUI();
 
     // ---- motion
-    frag.append(el('h3', { text: 'Motion' }));
-    const motion = el('div', { class: 'segmented', role: 'group', 'aria-label': 'Animations' });
-    for (const value of ['off', 'normal', 'fast']) {
+    frag.append(el('h3', { text: t('settings.motion') }));
+    const motion = el('div', { class: 'segmented', role: 'group', 'aria-label': t('settings.animations') });
+    for (const [value, label] of [['off', t('settings.motion_off')], ['normal', t('settings.motion_normal')], ['fast', t('settings.motion_fast')]]) {
       motion.append(
         el('button', {
           type: 'button',
           class: 'seg',
-          text: value,
+          text: label,
           'aria-pressed': String(draft.animations === value),
           onclick: (ev) => {
             draft.animations = value;
@@ -3216,13 +4231,23 @@ function openSettings() {
     frag.append(motion);
 
     // ---- sound
-    frag.append(el('h3', { text: 'Sound' }));
+    // Every control in this block previews live, and one policy decides what is heard (D-109
+    // and the 2026-11-30 three-exit ruling): the playlist plays only when its switch is on,
+    // sound effects are on and the screen under the sheet owns music (D-109: the home
+    // screen and the waiting room, never a board). The volume slider writes the manager's
+    // master gain as it is dragged, so the level is heard where it is chosen.
+    frag.append(el('h3', { text: t('settings.sound') }));
+    // Declared before the rows that call it: the sound switch changes whether the Music row
+    // can be used at all.
+    let refreshMusicDependents = () => {};
     const soundRow = el('div', { class: 'setting-row' });
     const soundSwitch = switchButton(draft.sound, (on) => {
       draft.sound = on;
       volume.disabled = !on;
+      applySound(draft.music, draft.sound);
+      refreshMusicDependents();
     });
-    soundRow.append(el('span', { class: 'setting-name', text: 'Sound effects' }), soundSwitch);
+    soundRow.append(el('span', { class: 'setting-name', text: t('settings.sound_effects') }), soundSwitch);
     frag.append(soundRow);
 
     const volumeRow = el('div', { class: 'setting-row' });
@@ -3232,23 +4257,42 @@ function openSettings() {
       max: '1',
       step: '0.05',
       value: String(draft.volume),
-      'aria-label': 'Volume',
+      'aria-label': t('settings.volume'),
       oninput: (ev) => {
         draft.volume = Number(ev.currentTarget.value);
+        // The master gain is what every bus - cue voices, the playlist and the end
+        // stinger - hangs under, so this is the whole of the slider's effect (audio.js
+        // setVolume). Cancel and Escape put the saved volume back.
+        app.audio.setVolume(draft.volume);
       },
     });
     volume.disabled = !draft.sound;
-    volumeRow.append(el('span', { class: 'setting-name', text: 'Volume' }), volume);
+    volumeRow.append(el('span', { class: 'setting-name', text: t('settings.volume') }), volume);
     frag.append(volumeRow);
 
+    // Menu music: the playlist's switch. The playlist lives at the manifest root, so it
+    // is not tied to any set; a disabled switch means silent, so the apply above stops the
+    // playlist rather than leaving it playing behind a dead row.
+    const musicRow = el('div', { class: 'setting-row' });
+    const musicSwitch = switchButton(draft.music, (on) => {
+      draft.music = on;
+      applySound(draft.music, draft.sound);
+    });
+    musicRow.append(el('span', { class: 'setting-name', text: t('settings.menu_music') }), musicSwitch);
+    frag.append(musicRow);
+    refreshMusicDependents = () => {
+      musicSwitch.disabled = !(draft.sound && menuHasTracks());
+    };
+    refreshMusicDependents();
+    frag.append(el('p', { class: 'hint', text: t('settings.sound_hint') }));
+
     // ---- rules
-    frag.append(el('h3', { text: 'Rules (next run)' }));
+    frag.append(el('h3', { text: t('settings.rules') }));
     const ruleRows = [
-      ['soloJester', 'Solo Jesters', 'Flip a Jester to discard your hand and refill. Sets the medal tier.'],
-      ['exactDamage', 'Exact kills return to the tavern', 'An enemy killed exactly goes on top of the tavern and joins your hand.'],
-      ['allowSoloYield', 'Allow yielding alone', 'Skip steps 2-3 and suffer the attack. Off by default.'],
-      ['allowOverpayDiscard', 'Allow overpaying in step 4', 'Keep discarding past the required total and end payment yourself.'],
-      ['chaos', 'Chaos royals', 'Shuffle all twelve Jacks, Queens and Kings instead of the fixed ramp. Not leaderboard-eligible.'],
+      ['soloJester', t('settings.rule_solo_jester'), t('settings.rule_solo_jester_hint')],
+      ['exactDamage', t('settings.rule_exact_damage'), t('settings.rule_exact_damage_hint')],
+      ['allowOverpayDiscard', t('settings.rule_overpay'), t('settings.rule_overpay_hint')],
+      ['chaos', t('settings.rule_chaos'), t('settings.rule_chaos_hint')],
     ];
     for (const [key, label, hint] of ruleRows) {
       const row = el('div', { class: 'setting-row setting-rule' });
@@ -3263,22 +4307,17 @@ function openSettings() {
         el('button', {
           type: 'button',
           class: 'ghost',
-          text: 'Cancel',
-          onclick: () => {
-            app.prefs.theme = original.theme;
-            app.prefs.back = original.back;
-            app.prefs.jokers = [...original.jokers];
-            app.prefs.jokersPicked = original.jokersPicked;
-            applyPrefs();
-            render();
-            closeOverlay();
-          },
+          text: t('settings.cancel'),
+          // The same exit as Escape and a backdrop click: the restore runs in the
+          // sheet's cancel hook, so the three cannot drift apart again.
+          onclick: () => { closeOverlay(); },
         }),
         el('button', {
           type: 'button',
           class: 'primary',
-          text: 'Save',
+          text: t('settings.save'),
           onclick: () => {
+            saved = true;
             app.prefs = draft;
             app.audio.setEnabled(draft.sound);
             app.audio.setVolume(draft.volume);
@@ -3291,7 +4330,7 @@ function openSettings() {
       ),
     );
     return frag;
-  }, '#btn-nav');
+  }, '#btn-nav', restoreOnCancel);
 }
 
 // switchButton is an accessible on/off control (aria-pressed on a real button).
@@ -3301,12 +4340,12 @@ function switchButton(initial, onChange) {
     class: 'switch',
     role: 'switch',
     'aria-checked': String(Boolean(initial)),
-    'aria-label': switchButton.label || 'Toggle',
+    'aria-label': switchButton.label || t('app.toggle'),
   });
   const paint = (on) => {
     btn.setAttribute('aria-checked', String(on));
     btn.textContent = '';
-    btn.append(el('span', { class: 'switch-knob', 'aria-hidden': 'true' }), el('span', { class: 'switch-text', text: on ? 'On' : 'Off' }));
+    btn.append(el('span', { class: 'switch-knob', 'aria-hidden': 'true' }), el('span', { class: 'switch-text', text: on ? t('app.on') : t('app.off') }));
   };
   paint(Boolean(initial));
   btn.addEventListener('click', () => {
@@ -3315,6 +4354,160 @@ function switchButton(initial, onChange) {
     onChange(next);
   });
   return btn;
+}
+
+// ---------------------------------------------------------------- account (ADR-016)
+
+// The identity this tab holds, filled from /api/me at boot. Sign-in is optional, so a host with no
+// client configured answers `enabled: false` — and then no door is drawn at all.
+const account = { enabled: false, signedIn: false, name: '', avatar: '' };
+
+// refreshAccount asks the one question about identity. It never throws: an unreachable /api/me
+// means "signed out", not a broken page.
+async function refreshAccount() {
+  try {
+    const { body } = await api('/api/me', { method: 'GET' });
+    if (body) {
+      account.enabled = Boolean(body.enabled);
+      account.signedIn = Boolean(body.signedIn);
+      account.name = body.name || '';
+      account.avatar = body.avatar || '';
+    }
+  } catch {
+    /* treat as signed out */
+  }
+  paintSignIn();
+}
+
+// paintSignIn shows the door, or the name of the person who came through it. Nothing else changes
+// when signed in: a run is a run, and the account only decides what the profile will count.
+function paintSignIn() {
+  const btn = $('#btn-signin');
+  const hist = $('#btn-history');
+  const inGame = Boolean(app.state || coop.code);
+  if (btn) {
+    btn.hidden = inGame || !account.enabled;
+    btn.textContent = account.signedIn ? `Signed in as ${account.name}` : 'Sign In';
+    btn.dataset.signedIn = String(account.signedIn);
+    btn.setAttribute('aria-label', account.signedIn ? `Signed in as ${account.name}. Open account.` : 'Sign In');
+  }
+  if (hist) {
+    hist.hidden = !inGame;
+  }
+}
+
+// openSignIn is the door and the account sheet in one: signed out it starts the flow, signed in it
+// offers the rename the design promises and a way out.
+function openSignIn() {
+  if (!account.signedIn) {
+    location.href = '/auth/google/start';
+    return;
+  }
+  overlay('signin-sheet', () => {
+    const frag = document.createDocumentFragment();
+    frag.append(el('h2', { text: t('account.title') }));
+    frag.append(el('p', { text: `Signed in as ${account.name}.` }));
+    frag.append(el('p', { class: 'hint', text: t('account.optional_note') }));
+
+    frag.append(el('h3', { text: t('account.display_name') }));
+    const row = el('div', { class: 'setting-row' });
+    const input = el('input', { type: 'text', maxlength: '20', value: account.name, 'aria-label': t('account.display_name') });
+    const save = el('button', {
+      type: 'button',
+      class: 'primary',
+      text: t('account.save'),
+      onclick: async () => {
+        save.disabled = true;
+        try {
+          const { body } = await api('/api/me', { method: 'POST', body: JSON.stringify({ name: input.value }) });
+          if (body && body.name) {
+            account.name = body.name;
+            paintSignIn();
+            toast(t('account.name_saved', { name: body.name }));
+            closeOverlay();
+          }
+        } catch (err) {
+          toast(err.message || t('account.name_save_failed'));
+          save.disabled = false;
+        }
+      },
+    });
+    row.append(el('span', { class: 'setting-name', text: t('account.name_label') }), input, save);
+    frag.append(row);
+    frag.append(el('p', {
+      class: 'hint',
+      text: t('account.name_note'),
+    }));
+    frag.append(el('p', {
+      class: 'hint',
+      text: t('account.privacy_note'),
+    }));
+
+    // The five rows of ADR-016. Medals are a solo figure and only on wins, so every other row prints a
+    // dash rather than a zero: a zero reads as "you had none", a dash reads as "not counted here".
+    frag.append(el('h3', { text: t('account.record') }));
+    const statsHost = el('div', { class: 'account-stats', 'aria-live': 'polite' }, el('p', { class: 'hint', text: t('account.loading') }));
+    frag.append(statsHost);
+    api('/api/account/stats')
+      .then(({ body }) => {
+        const stats = body && body.stats;
+        if (!stats) {
+          statsHost.textContent = t('account.record_failed');
+          return;
+        }
+        const rows = statsRows(stats);
+        const table = el('table', { class: 'stats-table' });
+        table.append(el('thead', {}, el('tr', {},
+          el('th', { scope: 'col', text: '' }),
+          el('th', { class: 'num', scope: 'col', text: t('account.col_games') }),
+          el('th', { class: 'num', scope: 'col', text: t('account.col_wins') }),
+          el('th', { class: 'num', scope: 'col', text: t('account.col_losses') }),
+          el('th', { class: 'num', scope: 'col', text: t('account.col_gold') }),
+          el('th', { class: 'num', scope: 'col', text: t('account.col_silver') }),
+          el('th', { class: 'num', scope: 'col', text: t('account.col_bronze') }),
+        )));
+        const tbody = el('tbody');
+        for (const r of rows) {
+          tbody.append(el('tr', { 'data-row': r.key },
+            el('th', { scope: 'row', text: r.label }),
+            el('td', { class: 'num stats-games', text: String(r.games) }),
+            el('td', { class: 'num stats-wins', text: String(r.wins) }),
+            el('td', { class: 'num stats-losses', text: String(r.losses) }),
+            el('td', { class: 'num stats-gold', text: r.gold }),
+            el('td', { class: 'num stats-silver', text: r.silver }),
+            el('td', { class: 'num stats-bronze', text: r.bronze }),
+          ));
+        }
+        table.append(tbody);
+        statsHost.replaceChildren(table);
+        statsHost.dataset.loaded = 'true';
+      })
+      .catch(() => { statsHost.textContent = t('account.record_failed'); });
+
+    const actions = el('div', { class: 'sheet-actions' });
+    actions.append(
+      el('button', {
+        type: 'button',
+        class: 'ghost',
+        text: t('account.sign_out'),
+        onclick: async () => {
+          try {
+            await api('/auth/signout', { method: 'POST', body: '{}' });
+          } catch {
+            /* the response clears the cookie when it lands */
+          }
+          account.signedIn = false;
+          account.name = '';
+          paintSignIn();
+          closeOverlay();
+          toast(t('account.signed_out'));
+        },
+      }),
+      el('button', { type: 'button', class: 'primary', text: 'Close', onclick: () => closeOverlay() }),
+    );
+    frag.append(actions);
+    return frag;
+  }, '#btn-signin');
 }
 
 async function openLeaderboard() {
@@ -3327,22 +4520,22 @@ async function openLeaderboard() {
   }
   overlay('leaderboard-sheet', () => {
     const frag = document.createDocumentFragment();
-    frag.append(el('h2', { text: 'Hall of the kingless' }));
-    frag.append(el('p', { class: 'hint', text: 'Only runs with a server-chosen seed can enter the hall.' }));
+    frag.append(el('h2', { text: t('leaderboard.title') }));
+    frag.append(el('p', { class: 'hint', text: t('leaderboard.lede') }));
     // An empty hall is one sentence, not three "No entries yet." footnotes under
     // three headings (0.9.9 panel); per-tier headings return as soon as any tier has
     // an entry.
-    const any = ['gold', 'silver', 'bronze'].some((t) => (data[t] || []).length > 0);
+    const any = ['gold', 'silver', 'bronze'].some((tier) => (data[tier] || []).length > 0);
     if (!any) {
-      frag.append(el('p', { class: 'empty', text: 'The hall is empty. Win a run with a server-chosen seed to enter it.' }));
+      frag.append(el('p', { class: 'empty', text: t('leaderboard.empty') }));
       frag.append(sheetClose());
       return frag;
     }
     for (const tier of ['gold', 'silver', 'bronze']) {
-      frag.append(el('h3', { class: `lb-tier tier-${tier}`, text: `${tier} victories` }));
+      frag.append(el('h3', { class: `lb-tier tier-${tier}`, text: t('leaderboard.tier_victories', { tier }) }));
       const rows = data[tier] || [];
       if (rows.length === 0) {
-        frag.append(el('p', { class: 'empty', text: 'No entries yet.' }));
+        frag.append(el('p', { class: 'empty', text: t('leaderboard.tier_empty') }));
         continue;
       }
       // A real table with fixed layout: the rank column is narrow, the name takes
@@ -3351,16 +4544,23 @@ async function openLeaderboard() {
       const table = el('table', { class: 'lb-table' });
       const head = el('tr', {},
         el('th', { class: 'rank', scope: 'col', text: '#' }),
-        el('th', { class: 'name', scope: 'col', text: 'name' }),
-        el('th', { class: 'num', scope: 'col', text: 'turns' }),
-        el('th', { class: 'num', scope: 'col', text: 'jesters' }),
-        el('th', { class: 'num played', scope: 'col', text: 'time' }),
+        el('th', { class: 'name', scope: 'col', text: t('leaderboard.col_name') }),
+        el('th', { class: 'num', scope: 'col', text: t('leaderboard.col_turns') }),
+        el('th', { class: 'num', scope: 'col', text: t('leaderboard.col_jesters') }),
+        el('th', { class: 'num played', scope: 'col', text: t('leaderboard.col_time') }),
       );
       const tbody = el('tbody');
       rows.forEach((entry, i) => {
         const tr = el('tr', {},
           el('td', { class: 'rank', text: String(i + 1) }),
-          el('td', { class: 'name', title: entry.name }, el('span', { text: entry.name })),
+          el('td', { class: 'name', title: entry.name },
+            // The jester's cap marks a run entered while signed in (ADR-016). A plain <img> of a fixed
+            // SVG, like the host crown -- no emoji, no inline markup, and the label says who it is for.
+            entry.account
+              ? el('img', { class: 'account-cap', src: '/img/brand/jester-cap.svg', alt: '', width: '16', height: '16' })
+              : null,
+            entry.account ? el('span', { class: 'visually-hidden', text: t('leaderboard.signed_in_label') }) : null,
+            el('span', { text: entry.name })),
           el('td', { class: 'num', text: String(entry.turns) }),
           el('td', { class: 'num', text: String(entry.jesters) }),
           el('td', { class: 'num played', text: formatDuration(entry.durationSeconds) }),
@@ -3380,7 +4580,17 @@ async function openLeaderboard() {
 // Three sheets built this exact markup by hand.
 function sheetClose() {
   return el('div', { class: 'sheet-actions' },
-    el('button', { type: 'button', class: 'primary', text: 'Close', onclick: closeOverlay }));
+    el('button', { type: 'button', class: 'primary', text: t('app.close'), onclick: closeOverlay }));
+}
+
+function openTutorialSheet() {
+  overlay('tutorial-sheet', () => {
+    const frag = document.createDocumentFragment();
+    frag.append(el('h2', { text: t('lesson.sheet_title') }));
+    frag.append(el('p', { text: t('lesson.sheet_lede') }));
+    frag.append(el('button', { type: 'button', class: 'primary', text: t('lesson.start'), onclick: () => { closeOverlay(); startLesson(); } }));
+    return frag;
+  });
 }
 
 function openRules() {
@@ -3388,7 +4598,7 @@ function openRules() {
     const frag = document.createDocumentFragment();
     // One title for both modes: the sentences below already say solo or co-op where
     // the rule differs, and a mode in the heading read as two different rulebooks.
-    frag.append(el('h2', { text: 'How to play Regicide' }));
+    frag.append(el('h2', { text: t('rules.title') }));
     const body = el('div', { class: 'rules-body' });
     body.innerHTML = `
       <p class="rules-video"><a href="https://www.youtube.com/watch?v=gfVkRaT9ZkY"
@@ -3410,8 +4620,9 @@ function openRules() {
 
       <h3>A turn</h3>
       <ol>
-        <li><strong>Play</strong> one card, a same-number combo, an Animal Companion pairing — or
-            yield.</li>
+        <li><strong>Play</strong> one card, a same-number combo or an Animal Companion pairing. A solo
+            seat always has a legal play, so there is nothing to yield: at a table, yielding is the choice
+            it is not in solo.</li>
         <li><strong>Resolve the suit power</strong> (it is mandatory).</li>
         <li><strong>Deal damage.</strong> Clubs double it. At zero health the royal is defeated and
             its attack is skipped.</li>
@@ -3476,7 +4687,7 @@ function openRules() {
             Pokémon. Pokémon art is detailed, so it is harder to read at four hands and on a phone.
             Fixed when the host deals; a player may look at a different set locally, and only their
             own screen changes.</li>
-        <li><strong>Chaos (royals mixed in)</strong> — shuffle all twelve royals into one pile, so a
+        <li><strong>Chaos (royals in random order)</strong> — shuffle all twelve royals into one pile, so a
             King can open the run. Chaos runs do not enter the leaderboard.</li>
         <li><strong>Turn passes when a royal falls</strong> — easier: the next seat takes the fresh
             royal instead of the killer facing it again.</li>
@@ -3484,7 +4695,7 @@ function openRules() {
             top of the tavern and joins a hand when drawn.</li>
         <li><strong>Spectators</strong> — people without a seat may watch read-only. They cannot act
             and cannot take a chair.</li>
-        <li><strong>Spectator hands</strong> — a spectator may look through one player's hand at a
+        <li><strong>Spectators see hands</strong> — a spectator may look through one player's hand at a
             time. Off: they see only the table.</li>
         <li><strong>Bots fill missing seats</strong> — a seat silent for a minute gets a bot until its
             player touches it. The bot uses the same rules and sees only its own hand.</li>
@@ -3499,7 +4710,7 @@ function openRules() {
       <p class="hint">Full source of truth: the official Regicide rulebook by Badgers from Mars. This
       screen is a summary; the engine implements the rulebook and the room options above.</p>`;
     frag.append(body);
-    frag.append(el('div', { class: 'sheet-actions' }, el('button', { type: 'button', class: 'primary', text: 'Got it', onclick: closeOverlay })));
+    frag.append(el('div', { class: 'sheet-actions' }, el('button', { type: 'button', class: 'primary', text: t('rules.got_it'), onclick: closeOverlay })));
     return frag;
   }, '#btn-rules');
 }
@@ -3507,7 +4718,7 @@ function openRules() {
 function openCredits() {
   overlay('credits-sheet', () => {
     const frag = document.createDocumentFragment();
-    frag.append(el('h2', { text: 'Credits & licences' }));
+    frag.append(el('h2', { text: t('credits.title') }));
     const list = el('div', { class: 'credits-list' });
     list.innerHTML = `
       <p><strong>Regicide — game credits.</strong> Designer: Andy Richdale, Luke Badger and
@@ -3521,7 +4732,10 @@ function openCredits() {
       Regicide deck, supplied by the operator for this private, non-commercial build.</p>
       <p><strong>Pokémon</strong> © Nintendo / Game Freak / Creatures Inc. The "RageIced" card sheets are a fan re-theme by
       Wil Su; this build is private and non-commercial.</p>
-      <p>Rules reference: the official A4 rulebook.</p>`;
+      <p>Rules reference: the official A4 rulebook.</p>
+      <p class="credits-legal">
+        <a href="/privacy">Privacy policy</a> · <a href="/terms">Terms of service</a>
+        — what the game records, and what it does not.</p>`;
     frag.append(list);
     frag.append(sheetClose());
     return frag;
@@ -3557,7 +4771,7 @@ function cardFace(card, opts = {}) {
       type: 'button',
       // pick-btn keeps the action distinct from the decorative card button
       class: `pick-btn ${opts.selected ? 'ghost' : 'primary'} small`,
-      text: opts.label || (opts.selected ? 'Remove from play' : 'Select for play'),
+      text: opts.label || (opts.selected ? t('zoom.remove_from_play') : t('zoom.select_for_play')),
       onclick: () => opts.onPick(card),
     }));
   }
@@ -3569,7 +4783,7 @@ function cardFace(card, opts = {}) {
 function openCardZoom(cards, { title, actions = [], onPickCard = null } = {}) {
   overlay('zoom-sheet', () => {
     const frag = document.createDocumentFragment();
-    frag.append(el('h2', { text: title || (cards.length === 1 ? 'Card' : `${cards.length} cards`) }));
+    frag.append(el('h2', { text: title || t('zoom.card_title', { count: cards.length }) }));
     const grid = el('div', { class: cards.length === 1 ? 'zoom-grid single' : 'zoom-grid' });
     for (const c of cards) {
       grid.append(cardFace(c, onPickCard ? { onPick: onPickCard, selected: app.selected.has(c.id) } : {}));
@@ -3579,7 +4793,7 @@ function openCardZoom(cards, { title, actions = [], onPickCard = null } = {}) {
     for (const a of actions) {
       row.append(el('button', { type: 'button', class: a.class || 'ghost', text: a.label, onclick: a.onClick }));
     }
-    row.append(el('button', { type: 'button', class: 'primary', text: 'Close', onclick: closeOverlay }));
+    row.append(el('button', { type: 'button', class: 'primary', text: t('app.close'), onclick: closeOverlay }));
     frag.append(row);
     return frag;
   });
@@ -3593,7 +4807,7 @@ function confirmJesterFlip() {
   openCardZoom([card], {
     title: 'Jester',
     actions: [{
-      label: `Flip Jester (discard ${s.hand.length} card${s.hand.length === 1 ? '' : 's'} · refill to ${s.maxHand})`,
+      label: t('zoom.flip_jester', { count: s.hand.length, max: s.maxHand }),
       class: 'primary',
       onClick: () => {
         closeOverlay();
@@ -3638,11 +4852,20 @@ async function watchReplay(mintUrl, headers) {
 // A finished table still owes the loser's last reveal. Opening the sheet on the same
 // frame cut the bot's play off mid-flight; wait for the reveal queue, then a beat.
 let endSheetTimer = 0;
+
+// endSheetWanted says whether the finished game still wants its result sheet. A rematch
+// lobby is a finished game the table has already moved past (D-102): the sheet belongs
+// to the previous deal, so neither a frame nor a timer already in flight may put it back
+// up over the lobby. This is also what keeps a reload into the lobby from opening one.
+function endSheetWanted() {
+  return Boolean(app.state) && Boolean(app.state.won || app.state.lost) && !inRematchLobby(coop.room);
+}
+
 function scheduleEndSheet(s) {
   if (endSheetTimer) return;
   const started = Date.now();
   const tick = () => {
-    if (!app.state || !(app.state.won || app.state.lost) || $('#end-sheet')) {
+    if (!endSheetWanted() || $('#end-sheet')) {
       endSheetTimer = 0;
       return;
     }
@@ -3652,13 +4875,58 @@ function scheduleEndSheet(s) {
     }
     endSheetTimer = setTimeout(() => {
       endSheetTimer = 0;
-      if (app.state && (app.state.won || app.state.lost) && !$('#end-sheet')) showEndSheet(app.state);
+      if (endSheetWanted() && !$('#end-sheet')) showEndSheet(app.state);
     }, 250);
   };
   endSheetTimer = setTimeout(tick, 250);
 }
 
+// logActions are the four "Log & replay" controls, shared by the end sheet and the
+// rematch lobby so one log is not offered two different ways. History and Copy log are
+// local text read from the finished board; Download the log and Watch the replay call
+// room routes only the host may use (D-47; room_api.go:588-599 and :602-618 answer 403
+// not_host to every other seat), which is why both models build them for the host alone.
+function logActions() {
+  return {
+    history: () => {
+      closeOverlay();
+      toggleHistory(true);
+    },
+    copyLog: () => copyText(historyAsText(), 'Game log copied'),
+    // A navigation cannot carry the seat header, so a plain location.href got a 401
+    // page instead of the file. Fetch it, then save the blob.
+    downloadLog: async () => {
+      try {
+        if (coop.code) {
+          await downloadLog(`/api/rooms/${encodeURIComponent(coop.code)}/replay`, `regicide-${coop.code}.jsonl`, seatHeader());
+        } else if (app.sessionId) {
+          await downloadLog(`/api/sessions/${encodeURIComponent(app.sessionId)}/replay`, `regicide-${app.sessionId.slice(0, 8)}.jsonl`, {});
+        }
+      } catch (err) {
+        toast(err.message || 'Could not download the log');
+      }
+    },
+    // The viewer needs a ticket instead of the seat header: mint one, then open.
+    watchReplay: async () => {
+      try {
+        if (coop.code) {
+          await watchReplay(`/api/rooms/${encodeURIComponent(coop.code)}/replay/ticket`, seatHeader());
+        } else if (app.sessionId) {
+          await watchReplay(`/api/sessions/${encodeURIComponent(app.sessionId)}/replay/ticket`, {});
+        }
+      } catch (err) {
+        toast(err.message || 'Could not open the replay');
+      }
+    },
+  };
+}
+
 function showEndSheet(s) {
+  // D-109 (corrected): the menu playlist does not play on the end sheet. The win/lose
+  // track does, and this sheet owns its lifetime until it closes.
+  screenOwnsMusic = false;
+  app.audio.stopMenuMusic();
+  app.audio.playEndStinger(s.won ? 'win' : 'lose');
   overlay('end-sheet', (sheet) => {
     // Heading and result copy come from the pure model; this function owns only the
     // DOM and the handlers. 0.9.8: the multiplayer sheet offers Play again, one
@@ -3671,11 +4939,13 @@ function showEndSheet(s) {
     const model = endSheetModel(s, {
       title: endTitle,
       inRoom: Boolean(coop.code),
+      replayDegraded: Boolean(coop.room && coop.room.replayDegraded),
       isHost: isHost(),
       seat: coop.seat,
       watching: Boolean(coop.watchId),
       hasSession: Boolean(app.sessionId),
       names,
+      lesson: lesson.info ? lessonProgress() : null,
     });
     const frag = document.createDocumentFragment();
     frag.append(el('h2', { text: model.title }));
@@ -3706,7 +4976,12 @@ function showEndSheet(s) {
     if (model.leaderboard && model.leaderboard.eligible) {
       frag.append(el('h3', { text: 'Enter the hall' }));
       const nameRow = el('div', { class: 'name-row' });
-      const input = el('input', { type: 'text', maxlength: '16', placeholder: 'Your name', 'aria-label': 'Name for the leaderboard' });
+      // A signed-in entry takes the account's name, so asking for one and then ignoring it is a lie the
+      // player has no way to see. Show the name that will be stored instead.
+      const signedInName = account.signedIn ? account.name : '';
+      const input = signedInName
+        ? el('p', { class: 'name-fixed', text: signedInName })
+        : el('input', { type: 'text', maxlength: '16', placeholder: 'Your name', 'aria-label': 'Name for the leaderboard' });
       const submit = el('button', {
         type: 'button',
         class: 'primary',
@@ -3716,7 +4991,7 @@ function showEndSheet(s) {
           try {
             const res = await api('/api/leaderboard', {
               method: 'POST',
-              body: JSON.stringify({ sessionId: app.sessionId, name: input.value }),
+              body: JSON.stringify({ sessionId: app.sessionId, name: signedInName || input.value }),
             });
             const rank = res.body && res.body.rank;
             app.audio.play('leaderboard');
@@ -3763,36 +5038,7 @@ function showEndSheet(s) {
       },
       leaderboard: () => openLeaderboard(),
       close: () => closeOverlay(),
-      history: () => {
-        closeOverlay();
-        toggleHistory(true);
-      },
-      copyLog: () => copyText(historyAsText(), 'Game log copied'),
-      // A navigation cannot carry the seat header, so a plain location.href got a 401
-      // page instead of the file. Fetch it, then save the blob.
-      downloadLog: async () => {
-        try {
-          if (coop.code) {
-            await downloadLog(`/api/rooms/${encodeURIComponent(coop.code)}/replay`, `regicide-${coop.code}.jsonl`, seatHeader());
-          } else if (app.sessionId) {
-            await downloadLog(`/api/sessions/${encodeURIComponent(app.sessionId)}/replay`, `regicide-${app.sessionId.slice(0, 8)}.jsonl`, {});
-          }
-        } catch (err) {
-          toast(err.message || 'Could not download the log');
-        }
-      },
-      // The viewer needs a ticket instead of the seat header: mint one, then open.
-      watchReplay: async () => {
-        try {
-          if (coop.code) {
-            await watchReplay(`/api/rooms/${encodeURIComponent(coop.code)}/replay/ticket`, seatHeader());
-          } else if (app.sessionId) {
-            await watchReplay(`/api/sessions/${encodeURIComponent(app.sessionId)}/replay/ticket`, {});
-          }
-        } catch (err) {
-          toast(err.message || 'Could not open the replay');
-        }
-      },
+      ...logActions(),
     };
 
     const actions = el('div', { class: 'sheet-actions' });
@@ -4003,20 +5249,54 @@ function wire() {
   });
 
   $('#btn-confirm').addEventListener('click', confirmSelection);
-  $('#btn-deselect').addEventListener('click', () => {
-    app.selected.clear();
-    render();
-  });
   $('#btn-history').addEventListener('click', () => toggleHistory());
   $('#history-close').addEventListener('click', () => closeHistory());
   $('#history-copy').addEventListener('click', () => copyText(historyAsText(), 'History copied'));
   $('#btn-jester').addEventListener('click', () => confirmJesterFlip());
-  $('#btn-yield').addEventListener('click', () => act({ type: 'yield' }));
+  $('#btn-yield').addEventListener('click', () => {
+    const s = app.state;
+    const legal = (s && s.legal) || [];
+    const onlyYield = yieldIsForced(legal);
+    if (onlyYield) { act({ type: 'yield' }); return; }
+    // The number that will actually be taken, not the royal's raw attack: a shield this turn means the
+    // bill is smaller, and a player deciding whether to yield is asking what it costs THEM.
+    // The bill that would land if you yielded now: the engine's incoming damage, which is the attack
+    // minus the shield standing against THIS royal, capped by what is still coming. It is not
+    // step4Required: that figure only exists once step 4 has begun, and a defeat skips step 4, so reading
+    // it here printed 0 on exactly the turn a player is deciding whether to yield.
+    const rawAtk = (s && (s.enemyAttack || s.EnemyAttack)) || 0;
+    const atk = s && s.incoming != null ? Math.max(0, Number(s.incoming)) : rawAtk;
+    // Name the card that hits you: "the royal" is a class, and a player about to take 10 damage is
+    // looking at one specific card. The state carries the enemy as a card id ("JH"), and cardLabel
+    // renders it the way the face reads.
+    const enemy = (s && s.enemy) || {};
+    const enemyName = enemy.label || (enemy.id ? cardLabel(enemy.id) : 'royal');
+    const body = `You deal no damage and raise no shield. The ${enemyName} hits you for ${atk}.`;
+    overlay('yield-confirm', (sheet) => {
+      const frag = document.createDocumentFragment();
+      frag.append(el('h2', { text: 'Yield this turn?' }));
+      frag.append(el('p', { text: body }));
+      const row = el('div', { class: 'sheet-actions' });
+      const cancel = el('button', { type: 'button', class: 'ghost', text: t('app.keep_playing'), onclick: () => closeOverlay() });
+      const confirm = el('button', { type: 'button', class: 'danger', text: 'Yield', onclick: () => { closeOverlay(); act({ type: 'yield' }); } });
+      row.append(cancel, confirm);
+      frag.append(row);
+      return frag;
+    });
+  });
   // The top-bar Menu is a menu, not a destructive button: it opens the sheet that
   // now owns Restart and "main menu" (an accidental click can no longer end a run).
   $('#btn-menu').addEventListener('click', openNav);
   $('#btn-nav').addEventListener('click', openNav);
   $('#btn-rules').addEventListener('click', openRules);
+  const backBtn = $('#btn-lesson-back');
+  if (backBtn) backBtn.addEventListener('click', backToLesson);
+  const nextBtn = $('#btn-lesson-next');
+  if (nextBtn) nextBtn.addEventListener('click', nextLessonStep);
+  // The sign-in door is a mock until A8 exists (ADR-016): it renders only for the flag, so
+  // a public site never shows a button that opens nothing.
+  $('#btn-signin').addEventListener('click', openSignIn);
+  refreshAccount();
   // Settings and Leaderboard live in the Menu sheet: the top bar keeps only the two
   // controls a player reaches for mid-run.
 
@@ -4026,6 +5306,12 @@ function wire() {
     const insideControls = ev.target && ev.target.closest && ev.target.closest('#peek, #actionbar');
     if (ev.key === 'Enter' && !insideControls && !$('#overlay-root').firstChild && !$('#btn-confirm').disabled) confirmSelection();
     if (ev.key === 'Escape') app.selected.clear(), render();
+  });
+  const board = $('#board');
+  if (board) board.addEventListener('click', (ev) => {
+    const t = ev.target;
+    if (t && t.closest && (t.closest('.card') || t.closest('#hand') || t.closest('#actionbar') || t.closest('#peek'))) return;
+    if (app.selected.size > 0) { app.selected.clear(); render(); }
   });
 }
 
@@ -4127,11 +5413,371 @@ async function runSmoke() {
     check('api.health', false, String(err));
   }
 
+    // The lesson is a menu item now, not a front-page button (operator, 2026-11-27), and the menu is
+    // two menus. Both lists are asserted as an ORDERED INVENTORY rather than item by item: the
+    // clutter the operator complained about grew one reasonable-looking addition at a time, and only
+    // an exact list catches the next one.
+    check('ui.lessonDoorGone', !$('#btn-tutorial'), 'no front-page lesson button');
+    {
+      const navLabels = async () => {
+        $('#btn-nav').click();
+        await new Promise((r) => setTimeout(r, 150));
+        const labels = [...document.querySelectorAll('#nav-sheet button')]
+          .map((b) => b.textContent.trim())
+          .filter((t) => t && t !== 'Close');
+        return labels;
+      };
+      const closeNav = () => {
+        const x = document.querySelector('#overlay-root .sheet-close, #overlay-root [data-close]');
+        if (x) x.click();
+      };
+      const home = await navLabels();
+      const signIn = account.enabled ? [account.signedIn ? `Signed in as ${account.name}` : 'Sign In'] : [];
+      const wantHome = [...signIn, 'Rules', 'Tutorial', 'Leaderboard', 'Settings', 'Credits & asset sources'];
+      check('ui.menuHomeExactly', home.join('|') === wantHome.join('|'), `got ${home.join('|')}`);
+      check('ui.menuHomeOrder', home.indexOf('Rules') === signIn.length && home.indexOf('Settings') === home.length - 2, home.join('|'));
+      // The top bar follows the screen: Sign In on the menu, History in a run (item 4).
+      check('ui.ariaExpandedClosed', $('#btn-nav').getAttribute('aria-expanded') === 'true', $('#btn-nav').getAttribute('aria-expanded'));
+      check('ui.topbarSwapsHistory', $('#btn-history').hidden && ($('#btn-signin').hidden === !account.enabled), `history=${$('#btn-history').hidden} signin=${$('#btn-signin').hidden}`);
+      const row = [...document.querySelectorAll('#nav-sheet button')].find((b) => b.textContent.trim() === 'Tutorial');
+      check('ui.lessonRowInMenu', Boolean(row), row ? 'present' : 'missing');
+      if (row) row.click();
+      await new Promise((r) => setTimeout(r, 300));
+      const start = [...document.querySelectorAll('#overlay-root button')].find((b) => b.textContent.trim() === 'Start');
+      check('ui.tutorialSheetStarts', Boolean(start), start ? 'Start button present' : 'no Start button in the sheet');
+      if (start) start.click();
+      await new Promise((r) => setTimeout(r, 2400));
+
+      // The lesson opens on the board tour: five stops that ask for nothing but Next. The smoke used to
+      // assume step 1 was a play and posted a card at it, which the engine refused ("unknown action
+      // type"). Walk the tour first, and assert it while walking.
+      {
+        let tours = 0;
+        let ringed = 0;
+        while (tours < 8) {
+          const next = $('#btn-lesson-next');
+          if (!next || next.hidden) break;
+          if ($('.is-lesson-focus')) ringed += 1;
+          if (tours === 0) {
+            // A tour stop is narration: pressing Play must change nothing. Select a card, press Play,
+            // and hold the line on the step and the seq.
+            const stepBefore = lesson.info.step;
+            const seqOf = () => (app.state && app.state.seq != null ? app.state.seq : app.seq);
+            const seqBefore = seqOf();
+            const card = $('#hand .card');
+            if (card) card.click();
+            await new Promise((r) => setTimeout(r, 120));
+            // Awaited and caught: with the guard missing the play reaches the engine, which refuses it, and
+            // an unhandled rejection would abort the whole smoke run instead of failing this one check.
+            try {
+              await confirmSelection();
+            } catch {
+              /* the refusal is the evidence */
+            }
+            await new Promise((r) => setTimeout(r, 300));
+            const nowSeq = seqOf();
+            check(
+              'ui.tourBlocksPlay',
+              typeof seqBefore === 'number' && lesson.info.step === stepBefore && nowSeq === seqBefore && Boolean(lessonTourStop()),
+              `step ${stepBefore}->${lesson.info.step} seq ${seqBefore}->${nowSeq} tour=${lessonTourStop()}`,
+            );
+            app.selected.clear();
+            render();
+          }
+          next.click();
+          tours += 1;
+          await new Promise((r) => setTimeout(r, 700));
+        }
+        check('tutorial.tourAdvances', tours === 5, `${tours} tour stops`);
+        check('tutorial.tourFocusRing', ringed === tours, `${ringed} of ${tours} tour stops drew a ring`);
+        check('tutorial.tourEndsOnAPlay', Boolean($('#btn-lesson-next')) && $('#btn-lesson-next').hidden, 'Next hidden on a move step');
+        check('tutorial.focusClearsOnPlay', !$('.is-lesson-focus') || $('#hand').classList.contains('is-lesson-focus'), 'no stray ring');
+      }
+      // The scripted cards are outlined as soon as the step arms, and the strip NAMES them.
+      // Both halves matter: an outline alone still leaves the sentence ambiguous when the hand
+      // holds three 5s, and a sentence alone still leaves the player hunting.
+      const stepIds = (i) => ((lesson.info.steps[i] || { cards: [] }).cards || []).map((c) => c.id);
+      if (lesson.info) {
+        const want = stepIds(lesson.info.step).slice().sort();
+        const marked = $$('#hand .card.is-scripted').map((c) => c.dataset.cardId).sort();
+        check('ui.lessonOutlinesOnArm', want.length > 0 && want.every((id, k) => id === marked[k]), `${want.join('+')} vs ${marked.join('+')}`);
+        const named = ($('#lesson-cards') || {}).textContent || '';
+        const label = (id) => id.slice(0, -1) + ({ S: '♠', H: '♥', D: '♦', C: '♣' }[id.slice(-1)] || '');
+        check('ui.lessonNamesTheCards', want.length === 0 || want.every((id) => named.includes(label(id))), `${named} for ${want.join('+')}`);
+        check('ui.lessonNamesNothingElse', app.selected.size === 0 && !app.busy, app.selected.size);
+      }
+
+      const clickCards = async (ids) => {
+        for (const card of $$('#hand .card')) card.classList.remove('is-selected');
+        app.selected.clear();
+        for (const id of ids) {
+          const card = $(`#hand .card[data-card-id="${id}"]`);
+          if (card) card.click();
+        }
+        await new Promise((r) => setTimeout(r, 150));
+      };
+
+      // THE WHOLE LESSON, posted through the very session the page holds: tour stops via the lesson
+      // route (they are not engine actions), moves via the actions route. The page then adopts the
+      // server's answer, so what is proved is the DONE state and what it renders.
+      if (lesson.info) {
+        let body = null;
+        const sid = app.sessionId;
+        let advanced = false;
+        for (let k = (lesson.info.step || 0); k < lesson.info.steps.length; k++) {
+          const before = lesson.info.step;
+          const st = lesson.info.steps[k];
+          const tour = st.kind === 'tour' || st.kind === 'watch';
+          const action = { type: st.kind };
+          if ((st.cards || []).length) action.cardIds = st.cards.map((c) => c.id);
+          const res = await api(
+            tour ? `/api/sessions/${sid}/lesson/next` : `/api/sessions/${sid}/actions`,
+            {
+              method: 'POST',
+              body: JSON.stringify(tour
+                ? { actionId: `smoke-tour-${k}-${Date.now()}` }
+                : { actionId: `smoke-lesson-${k}-${Date.now()}`, expectedSeq: app.seq, action }),
+            },
+          );
+          body = res.body;
+          if (body && body.state) { app.seq = body.seq ?? app.seq; app.state = body.state; }
+          if (body && body.tutorial) adoptSession(body);
+          if (!tour && !advanced) {
+            // The first MOVE must move the script: a play the step named advances it by one. (The tour
+            // walk above already proves the tour half.)
+            await new Promise((r) => setTimeout(r, 150));
+            check('ui.lessonAdvancesOnScriptedPlay', lesson.info.step === before + 1, `step ${before} -> ${lesson.info.step} after ${st.expect}`);
+            advanced = true;
+          }
+        }
+        if (body) {
+          adoptSession(body);
+          await new Promise((r) => setTimeout(r, 250));
+          check('ui.lessonCompletes', $('#lesson-strip').dataset.lessonState === 'done', $('#lesson-strip').dataset.lessonState);
+          check(
+            'ui.lessonCompleteStopsCoaching',
+            ($('#lesson-cards').hidden || $('#lesson-cards').textContent === '')
+              && $$('#hand .card.is-scripted').length === 0
+              && $('#lesson-count').textContent === 'Lesson complete',
+            `cards="${$('#lesson-cards').textContent}" outlined=${$$('#hand .card.is-scripted').length}`,
+          );
+        }
+      }
+
+      // The hand-over: the script ends and the game does not. The player must be offered both ways to
+      // carry on (the operator's ask), and the bot banner must be able to appear and go away.
+      {
+        check(
+          'tutorial.handOverSheet',
+          Boolean($('#overlay-root')) && /Keep playing/.test($('#overlay-root').textContent || '')
+            && /Watch a bot finish it/.test($('#overlay-root').textContent || ''),
+          ($('#overlay-root').textContent || '').slice(0, 80),
+        );
+        // One Esc must not cost the player the choice: the strip keeps a way back in, and the way back has
+        // to actually reopen the sheet rather than just say "Continue".
+        closeOverlay();
+        const cont = $('#btn-lesson-next');
+        cont && cont.click();
+        await new Promise((r) => setTimeout(r, 250));
+        check(
+          'tutorial.handOverReopens',
+          Boolean(cont) && !cont.hidden && cont.dataset.action === 'continue'
+            && /Watch a bot finish it/.test(($('#overlay-root') || {}).textContent || ''),
+          `hidden=${cont ? cont.hidden : 'missing'} action=${cont ? cont.dataset.action : ''}`,
+        );
+        // Drive the real control, with the sheet still open: the button is what a player presses, and it is
+        // also what starts the watcher that carries the bot's moves onto a solo page.
+        let botOK = false;
+        {
+          const watchBtn = [...document.querySelectorAll('#overlay-root button')].find((b) => /Watch a bot/.test(b.textContent));
+          if (watchBtn) watchBtn.click();
+          await new Promise((r) => setTimeout(r, 700));
+          botOK = Boolean(lesson.bot) && Boolean(botWatch.timer);
+          check('tutorial.watchBotStarts', botOK, `bot=${lesson.bot} watcher=${Boolean(botWatch.timer)} btn=${Boolean(watchBtn)}`);
+        }
+        if (botOK) {
+          await new Promise((r) => setTimeout(r, 200));
+          check('tutorial.botBanner', Boolean($('#bot-banner')) && /bot is playing/.test($('#bot-banner').textContent), $('#bot-banner') ? 'banner' : 'missing');
+          // The banner is a promise. A solo page has no stream, so the watcher is the only thing that can
+          // carry a bot move onto the screen. Prove it by making the page stale and requiring the watcher
+          // to repair it: the bot's own pacing is real time, and the gate runs on a virtual clock, so this
+          // is the strongest form that is not a flaky race.
+          const running = Boolean(botWatch.timer);
+          const trueSeq = app.seq;
+          app.seq = trueSeq - 1;
+          // One poll interval is 900 ms; 950 guarantees one tick without spending budget the other checks need.
+        await new Promise((r) => setTimeout(r, 950));
+          check(
+            'tutorial.botPlaysOnScreen',
+            running && app.seq === trueSeq,
+            `watcher=${running} seq ${trueSeq - 1} -> ${app.seq} (server ${trueSeq})`,
+          );
+          await api(`/api/sessions/${app.sessionId}/bot`, { method: 'DELETE' }).catch(() => {});
+          lesson.bot = false;
+          stopBotWatch();
+          renderBotBanner();
+          await new Promise((r) => setTimeout(r, 150));
+          check('tutorial.botBannerClears', !$('#bot-banner'), 'banner gone');
+        }
+      }
+
+      // "Keep playing" bumps the server's sequence (it is a hand-over, not an action). The page has to adopt
+      // it, or the player's very next move is refused as stale -- which is exactly what happened.
+      {
+        const cont2 = $('#btn-lesson-next');
+        cont2 && cont2.click();
+        await new Promise((r) => setTimeout(r, 250));
+        const keep = [...document.querySelectorAll('#overlay-root button')].find((b) => /Keep playing/.test(b.textContent));
+        keep && keep.click();
+        await new Promise((r) => setTimeout(r, 400));
+        let serverSeq = -1;
+        try {
+          const { body } = await api(`/api/sessions/${app.sessionId}`);
+          serverSeq = body && typeof body.seq === 'number' ? body.seq : -1;
+        } catch {
+          serverSeq = -1;
+        }
+        check(
+          'ui.handOverAdoptsSequence',
+          Boolean(keep) && serverSeq >= 0 && app.seq === serverSeq && !lesson.info,
+          `page ${app.seq} server ${serverSeq} lesson=${Boolean(lesson.info)}`,
+        );
+      }
+
+      // B7's guard: another tab can end the lesson under a watching one. The poll must clear the flag, the
+      // banner and itself when the adopted payload carries no tutorial. The lesson has just been handed over
+      // above, so the session the poll will read is exactly that case.
+      {
+        const hadInfo = lesson.info;
+        lesson.info = { id: 'first-lesson', title: 't', steps: [{ seq: 1 }], step: 1 };
+        lesson.bot = true;
+        try { renderBotBanner(); } catch { /* painting is not the claim */ }
+        const painted = Boolean($('#bot-banner'));
+        startBotWatch();
+        // One poll interval is 900 ms. The check fails closed, so a short wait costs a false FAIL and a
+        // re-run; 1400 is the same margin the repair check above uses.
+        await new Promise((r) => setTimeout(r, 1400));
+        const cleared = !lesson.bot && !$('#bot-banner');
+        // "and itself": resetBotSeat must have stopped the poll, not only cleared the flag.
+        const stopped = botWatch.timer === 0;
+        stopBotWatch();
+        // Leave the page as it was found: the poll's render() opens the lesson-end sheet for the fabricated
+        // lesson, and that sheet must not sit over the checks that follow.
+        lesson.info = hadInfo;
+        closeOverlay();
+        check(
+          'ui.botBannerClearsWhenTheLessonIsGone',
+          painted && cleared && stopped,
+          `painted=${painted} bot=${lesson.bot} banner=${Boolean($('#bot-banner'))} stopped=${stopped}`,
+        );
+      }
+
+      // The end sheet's lesson line, in its three shapes. Rendering the sheet needs a finished
+      // game; the wording and the branch are what can be pinned here.
+      const endLine = (opts) => (endSheetModel({}, { lesson: opts }).lines || []).map((l) => l.text).join(' ');
+      check('ui.lessonEndSheetDone', /Lesson complete/.test(endLine({ done: true, left: false })), endLine({ done: true, left: false }).slice(0, 60));
+      check('ui.lessonEndSheetLeft', /left early/.test(endLine({ done: false, left: true })), endLine({ done: false, left: true }).slice(0, 60));
+      check('ui.lessonEndSheetCut', /ended before the lesson/.test(endLine({ done: false, left: false })), endLine({ done: false, left: false }).slice(0, 60));
+      check('ui.lessonEndSheetNeverScored', /not scored/.test(endLine({ done: true, left: false })), 'scored word missing');
+
+      // Hand the tab back to the menu: the suite's own games start from here.
+      await abandonGame();
+    }
+
   try {
     const created = await createGame({ seed: 'SMOKE-SEED-1' });
     check('game.create', Boolean(created.sessionId) && created.state.hand.length === 8, `${created.state.hand.length} cards`);
     check('game.seedVisibleWhenChosen', created.state.seedVisible === true, created.state.seed);
     check('game.legalActions', (created.state.legal || []).length > 0, (created.state.legal || []).length);
+    // A lesson is a run, so its door must NOT be offered over one: the menu's own
+    // "Main menu (abandon run)" is the way out, and it asks first.
+    $('#btn-nav').click();
+    await new Promise((r) => setTimeout(r, 250));
+    {
+      // The in-game menu, asserted as an ordered inventory: the run controls first (the operator's
+      // order), then the settings-level items, then the way out. Tutorial and Leaderboard must NOT
+      // be here — a lesson is a run that would orphan this one, and a hall entry needs a solo run.
+      const labels = [...document.querySelectorAll('#nav-sheet button')]
+        .map((b) => b.textContent.trim())
+        .filter((t) => t && t !== 'Close');
+      const want = ['Main Menu (Abandon Run)', 'Restart Run', 'History', 'Rules', 'Settings',
+        'Credits & asset sources'];
+      check('ui.menuRunExactly', labels.join('|') === want.join('|'), `got ${labels.join('|')}`);
+      check(
+        'ui.lessonRowOnlyOnTheMenu',
+        !labels.some((t) => t === 'Tutorial' || t === 'Learn to play'),
+        'a lesson door was offered mid-run',
+      );
+      check('ui.runMenuNoLeaderboard', !labels.includes('Leaderboard'), 'leaderboard offered mid-run');
+      check('ui.topbarHistoryInRun', !$('#btn-history').hidden && $('#btn-signin').hidden,
+        `history=${$('#btn-history').hidden} signin=${$('#btn-signin').hidden}`);
+      {
+        // The bug a player hit: watch a lesson bot, start an ordinary run, and the banner follows you with
+        // a Stop button that cancels nothing.
+        const hadLesson = lesson.info;
+        lesson.info = null;
+        lesson.bot = true;
+        renderBotBanner();
+        const leaked = Boolean($('#bot-banner'));
+        lesson.info = hadLesson;
+        lesson.bot = false;
+        renderBotBanner();
+        check('ui.botBannerNeedsALesson', !leaked, leaked ? 'banner painted without a lesson' : 'no banner');
+      }
+      {
+        // A finished game: the primary control is the way home, and leaving it is not an abandonment.
+        const live = app.state;
+        const wasPhase = live.phase;
+        live.phase = 'won';
+        // Enter the finished-board state for real: the rule being tested is `body.is-over .actionbar
+        // button`, and measuring the button without that class measured nothing (B9's own probe found it).
+        document.body.classList.add('is-over');
+        renderActionbar(live);
+        const btn = $('#btn-confirm');
+        const label = btn.textContent.trim();
+        const enabled = !btn.disabled;
+        // The decision only: ending the run here would take the rest of the suite with it.
+        const asksWhenOver = needsAbandonConfirm({ phase: 'won' });
+        const asksWhenOverLost = needsAbandonConfirm({ phase: 'lost' });
+        const asksMidGame = needsAbandonConfirm({ phase: 'step1' });
+        live.phase = wasPhase;
+        document.body.classList.remove('is-over');
+        renderActionbar(live);
+        // Clickable, not just enabled: body.is-over made every actionbar button pointer-events:none, so the
+        // "Main menu" exit was mouse-dead once the result sheet closed and this check could not see it (B9).
+        // Computed style, measured INSIDE the finished-board state: the first version read the button without
+        // `body.is-over`, so the rule under test never applied and the check could not fail. Rendering the bar
+        // can clear the class, so it is re-asserted immediately before the read and its presence is part of
+        // the verdict -- a check that measures the wrong state must fail, not pass quietly.
+        document.body.classList.add('is-over');
+        const inFinishedState = document.body.classList.contains('is-over');
+        // Removed again below: the rest of the smoke must not run against a dimmed board.
+        const pointerEvents = getComputedStyle(btn).pointerEvents;
+        const clickable = inFinishedState && pointerEvents !== 'none';
+        check(
+          'ui.finishedButtonReturnsToMenu',
+          label === 'Main menu' && enabled && clickable,
+          `"${label}" disabled=${!enabled} state=${inFinishedState} pointer-events=${pointerEvents}`,
+        );
+        document.body.classList.remove('is-over');
+        check(
+          'ui.finishedAbandonSkipsConfirm',
+          !asksWhenOver && !asksWhenOverLost && asksMidGame,
+          `over=${asksWhenOver}/${asksWhenOverLost} mid=${asksMidGame}`,
+        );
+      }
+      check('ui.abandonAsksFirst', (() => {
+        const item = [...document.querySelectorAll('#nav-sheet button')].find((b) => /Abandon Run/.test(b.textContent));
+        if (!item) return false;
+        item.click();
+        const sheet = $('#overlay-root') && $('#overlay-root').textContent;
+        return /Abandon this run\?/.test(sheet || '') && Boolean(app.sessionId);
+      })(), 'the abandon item must ask before it ends the run');
+      closeOverlay();
+      check('ui.runMenuNoSignIn', !labels.some((t) => t.startsWith('Sign') || t.startsWith('Signed in')),
+        'sign-in offered mid-run');
+    }
+    closeOverlay();
 
     const single = (created.state.legal || []).find((a) => a.type === 'play' && (a.cardIds || []).length === 1);
     check('game.singlePlayOffered', Boolean(single), single && single.cardIds[0]);
@@ -4148,6 +5794,297 @@ async function runSmoke() {
         : Boolean(textFor(handCard.dataset.card))),
       themeInfo(app.prefs.theme).id,
     );
+    // T1.4: the faces a player looks at first must not be deferred. The hand and the
+    // royal ask for eager loading, which is the browser default and is spelled by
+    // leaving the attribute off; the piles stay lazy by scope, not by position: the hand
+    // has already fetched and cached that art, and the discard and played faces are visible
+    // above it. The deck stack keeps its lazy back because a back is one image, not a
+    // first-paint face — and not because it is off-screen. The lazy check is the control
+    // that keeps this honest: if the seam leaks and everything turns eager, the two eager
+    // checks would pass while the lazy one fails.
+    {
+      const loadingOf = (el) => (el ? (el.hasAttribute('loading') ? `loading="${el.getAttribute('loading')}"` : 'no loading attribute (eager)') : 'missing face');
+      const handFace = $('#hand .card .card-img');
+      check('ui.handFirstFaceEagerNoLoading', Boolean(handFace) && !handFace.hasAttribute('loading'), loadingOf(handFace));
+      const royalFace = $('#enemy-card .card-img');
+      check('ui.royalFaceEagerNoLoading', Boolean(royalFace) && !royalFace.hasAttribute('loading'), loadingOf(royalFace));
+      const stackFace = $('#tavern-art .card-back img');
+      check('ui.deckStackFaceStillLazy', Boolean(stackFace) && stackFace.getAttribute('loading') === 'lazy', loadingOf(stackFace));
+    }
+
+    // A5.1 — every action on the board is reachable from the keyboard (WCAG 2.2 AA:
+    // keyboard complete). The walk is structural on purpose: a native button is
+    // operable by construction, and any other element that answers a click must carry
+    // the royal's idiom — role="button", a tab stop, an Enter/Space handler. The only
+    // exclusions are principled, not per-control: an aria-hidden subtree is
+    // decorative content, and a control nested inside another control is the
+    // ancestor's content (the royal's slot holds a <button> face with tabIndex -1;
+    // the slot is the tab stop and the activation, the face is not a second action).
+    {
+      const problems = [];
+      let reachedCount = 0;
+      const NATIVE = new Set(['BUTTON', 'A', 'INPUT', 'SELECT', 'TEXTAREA', 'SUMMARY']);
+      const hasAction = (node) => NATIVE.has(node.tagName)
+        || ['button', 'link', 'option', 'tab', 'switch'].includes(node.getAttribute('role') || '')
+        || typeof node.onclick === 'function'
+        || typeof node.onkeydown === 'function';
+      const hiddenFromLayout = (node) => {
+        for (let n = node; n && n.nodeType === 1; n = n.parentElement) {
+          if (n.hidden || n.getAttribute('aria-hidden') === 'true') return true;
+          const cs = getComputedStyle(n);
+          if (cs.display === 'none' || cs.visibility === 'hidden') return true;
+        }
+        return false;
+      };
+      const nestedInAControl = (node) => {
+        for (let n = node.parentElement; n && n.nodeType === 1; n = n.parentElement) {
+          if (hasAction(n)) return true;
+        }
+        return false;
+      };
+      const walk = (root) => {
+        const reached = [];
+        for (const node of root.querySelectorAll('*')) {
+          if (!hasAction(node) || nestedInAControl(node) || hiddenFromLayout(node)) continue;
+          // A disabled control has no action to reach; that is a state, not a failure.
+          if (node.disabled || node.getAttribute('aria-disabled') === 'true') continue;
+          const cls = typeof node.className === 'string' && node.className.trim() ? `.${node.className.trim().split(/\s+/)[0]}` : '';
+          const desc = `${node.tagName.toLowerCase()}${node.id ? `#${node.id}` : cls}`;
+          const tabbable = node.tabIndex >= 0;
+          const operable = NATIVE.has(node.tagName)
+            || (node.getAttribute('role') === 'button' && typeof node.onkeydown === 'function');
+          if (!tabbable) problems.push(`${desc} is not tab-reachable (tabindex ${node.tabIndex})`);
+          if (!operable) problems.push(`${desc} has no keyboard activation`);
+          if (tabbable && operable) reached.push(node);
+        }
+        reachedCount += reached.length;
+        return reached;
+      };
+      const among = (reached, sel) => reached.some((n) => n.matches(sel));
+
+      // Arm the primary action the way a player would — select a card the rules
+      // accept — so Play is a live control, not a disabled one.
+      const pickId = single ? single.cardIds[0] : null;
+      const cardBtn = pickId ? $(`#hand .card[data-card="${pickId}"]`) : $('#hand .card');
+      if (!cardBtn) problems.push('hand: no card to select');
+      else {
+        cardBtn.click();
+        await new Promise((r) => setTimeout(r, 150));
+        const marked = pickId ? $(`#hand .card[data-card="${pickId}"]`) : $('#hand .card');
+        if (!marked || marked.getAttribute('aria-selected') !== 'true') problems.push('a card did not become selectable');
+      }
+
+      const reached = walk(document.body);
+      if (!among(reached, '#hand .card')) problems.push('the hand cards are not keyboard reachable');
+      if (app.state.enemy && !among(reached, '#enemy-card')) problems.push('the royal is not keyboard reachable');
+      if (single) {
+        if ($('#btn-confirm').disabled) problems.push('the primary action did not arm on selection');
+        else if (!among(reached, '#btn-confirm')) problems.push('the primary action is not keyboard reachable while armed');
+      }
+      if (!among(reached, '#btn-menu') && !among(reached, '#btn-nav')) problems.push('no menu button is keyboard reachable');
+      // A phone moves History into the menu sheet; where the top-bar button is
+      // visible it must also be reachable directly.
+      const histBtn = $('#btn-history');
+      if (histBtn && !hiddenFromLayout(histBtn) && !among(reached, '#btn-history')) {
+        problems.push('History is not keyboard reachable in the top bar');
+      }
+
+      // A5.2 - focus must be visible, not just reachable. What a --dump-dom smoke can
+      // honestly own is the DECLARATION: every live control is matched by a
+      // :focus-visible rule that declares an indicator, and a ring written as bare
+      // :focus does not count, because that ring also lands on a mouse click.
+      // It cannot own the drawing. Measured in this Chromium: script focus() leaves
+      // :focus-visible unmatched (outline-style none), and a synthetic Tab is not a
+      // trusted input, so there is no in-page way to make the browser draw the ring -
+      // only a fake stylesheet override would, and that would prove the fake. The
+      // drawn ring is asserted where real key presses exist: scripts/focus-shots.mjs
+      // Tabs to a card and a button over CDP and reads outline-style/width before it
+      // takes each picture. That is why this check is not called "IsDrawn".
+      const ringProblems = [];
+      let ringCovered = 0;
+      const ringAudit = (() => {
+        const rules = [];
+        const collect = (list) => {
+          for (const rule of list) {
+            // CSSStyleRule also exposes a (usually empty) cssRules for nesting, so the
+            // recursion must be keyed on the rule TYPE, not on the property existing.
+            if (rule.type === 4) collect(rule.cssRules); // CSSMediaRule
+            else if (rule.selectorText && rule.selectorText.includes(':focus-visible')) rules.push(rule);
+          }
+        };
+        for (const sheet of document.styleSheets) {
+          try { collect(sheet.cssRules); } catch { /* a blocked foreign sheet is not ours */ }
+        }
+        // Native controls keep the browser's own ring (nothing here resets it); the
+        // audit owns the custom controls whose ring the sheet styles.
+        const NATIVE_RING = new Set(['INPUT', 'SELECT', 'TEXTAREA', 'SUMMARY']);
+        const covered = (node) => rules.some((rule) => {
+          const hit = rule.selectorText.split(',').some((part) => {
+            const sel = part.trim().replace(/:focus-visible/g, '');
+            if (!sel) return false;
+            try { return node.matches(sel); } catch { return false; }
+          });
+          if (!hit) return false;
+          const s = rule.style;
+          // A shorthand outline with a var() colour leaves the longhands empty, so the
+          // shorthand is read as well as the pieces.
+          return Boolean(s.outline || s.outlineStyle || s.outlineWidth || s.borderColor || s.boxShadow
+            || s.color || s.backgroundColor || s.backgroundImage);
+        });
+        return (nodes, where) => {
+          for (const node of nodes) {
+            if (NATIVE_RING.has(node.tagName) || covered(node)) { ringCovered++; continue; }
+            const cls = typeof node.className === 'string' && node.className.trim()
+              ? `.${node.className.trim().split(/\s+/)[0]}` : '';
+            ringProblems.push(`${node.tagName.toLowerCase()}${node.id ? `#${node.id}` : cls} (${where}) has no :focus-visible rule`);
+          }
+        };
+      })();
+      ringAudit(reached, 'board');
+      // The move log is a tab stop of its own (tabindex 0, so a keyboard player can
+      // scroll it) and not an action, so the walk does not list it: asserted here.
+      ringAudit([$('#history-list')].filter(Boolean), 'history log');
+
+      // History and Settings are menu rows on every width, so the sheet is where both
+      // are asserted; Settings is then opened and walked with the same probe, so a
+      // setting that only answers a pointer is caught here too.
+      const opener = among(reached, '#btn-menu') ? $('#btn-menu') : $('#btn-nav');
+      if (!opener) problems.push('no menu button to open');
+      else {
+        opener.click();
+        await new Promise((r) => setTimeout(r, 150));
+        const sheet = walk($('#overlay-root'));
+        ringAudit(sheet, 'menu sheet');
+        const row = (label) => sheet.find((n) => n.textContent.trim() === label);
+        if (!row('History')) problems.push('the menu sheet has no keyboard-reachable History');
+        if (!row('Settings')) problems.push('the menu sheet has no keyboard-reachable Settings');
+        if (row('Settings')) {
+          row('Settings').click();
+          await new Promise((r) => setTimeout(r, 150));
+          ringAudit(walk($('#overlay-root')), 'settings sheet');
+        }
+        closeOverlay();
+      }
+
+      // The one non-native idiom also gets an end-to-end proof: Enter on the royal's
+      // slot must open the inspect sheet, exactly as a click does.
+      const royal = $('#enemy-card');
+      if (royal) {
+        royal.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+        if (!$('#overlay-root .sheet')) problems.push('Enter on the royal does not open its card');
+        closeOverlay();
+      }
+
+      // Leave the table as it was found: the play below selects its own card.
+      app.selected.clear();
+      render();
+      check(
+        'a11y.keyboardReachesEveryAction',
+        problems.length === 0,
+        problems.slice(0, 6).join(' | ') || `${reachedCount} controls reached by keyboard`,
+      );
+      check(
+        'a11y.focusRingDeclared',
+        ringProblems.length === 0,
+        ringProblems.slice(0, 6).join(' | ') || `${ringCovered} controls carry a keyboard focus indicator`,
+      );
+    }
+
+    // A5.3 — one polite region speaks for the board, and it speaks once per change.
+    // Measured on the real region and the real render: a MutationObserver counts
+    // WRITES (a write appends one text node), not text, so rewriting an identical
+    // sentence (the Group 0 #6 defect) fails here even though the region would still
+    // read the same. One fact is moved (the royal takes three more damage), then the
+    // same state is rendered again.
+    {
+      const region = $('#table-announcer');
+      const said = region ? region.textContent : '';
+      // The records are counted in the CALLBACK: a MutationObserver's delivery is a
+      // microtask, so the queue is already drained by the time an await returns and
+      // takeRecords() would report nothing. Counting the batch is still counting the
+      // writes a screen reader would have been asked to speak.
+      let writes = 0;
+      const seen = region ? new MutationObserver((records) => {
+        writes += records.filter((r) => r.type === 'childList' && r.addedNodes.length > 0).length;
+      }) : null;
+      if (seen) seen.observe(region, { childList: true, characterData: true, subtree: true });
+      const state = app.state;
+      const damage = state.damage;
+      state.damage = Math.min(state.enemyHealth, damage + 3);
+      render();
+      // The sentence joins the frame's news and is written at the end of the task (see
+      // announceNews), so the microtask queue has to drain before it can be counted.
+      await Promise.resolve();
+      const changed = writes;
+      const once = region ? region.textContent : '';
+      writes = 0;
+      render();
+      await Promise.resolve();
+      const repeated = writes;
+      const still = region ? region.textContent : '';
+      if (seen) seen.disconnect();
+      // Leave the board as it was found.
+      state.damage = damage;
+      render();
+      check(
+        'a11y.announcesOnce',
+        Boolean(region) && changed === 1 && once !== said && repeated === 0 && still === once,
+        `"${said}" -> "${once}" in ${changed} write(s); an unchanged re-render wrote ${repeated}`,
+      );
+    }
+
+    // A5.4 - every control has a name, and the name is the kind a screen reader reads
+    // out as the control's own: aria-labelledby, then aria-label, then its content.
+    // A placeholder, a title, or an icon is none of those (they are the visual hint),
+    // which is why the seed field spells aria-label="Seed (optional)" as well as its
+    // placeholder.
+    // Two exclusions, both principled rather than per-control: an aria-hidden subtree
+    // is not addressed at all, and tabindex="-1" is out of the tab order, so no player
+    // ever lands on it (the royal's face inside its inspectable slot is that case).
+    {
+      const nameless = [];
+      let namedCount = 0;
+      // The name from content stops at an aria-hidden child, the way the accessible
+      // name computation does: the royal's slot would otherwise be "named" by the ⊘
+      // glyph it hides from a screen reader.
+      const textContentOf = (node) => {
+        let text = '';
+        for (const child of node.childNodes) {
+          if (child.nodeType === 3) text += child.nodeValue;
+          else if (child.nodeType === 1 && child.getAttribute('aria-hidden') !== 'true') text += ` ${textContentOf(child)}`;
+        }
+        return text.replace(/\s+/g, ' ').trim();
+      };
+      const nameOf = (node) => {
+        const direct = (node.getAttribute('aria-label') || '').trim();
+        if (direct) return direct;
+        const ids = (node.getAttribute('aria-labelledby') || '').trim().split(/\s+/).filter(Boolean);
+        const byId = ids.map((id) => {
+          const target = document.getElementById(id);
+          return target ? textContentOf(target) : '';
+        }).join(' ').trim();
+        return byId || textContentOf(node);
+      };
+      for (const node of $$('button, [role="button"], a[href], input, select, [tabindex="0"]')) {
+        if (node.getAttribute('tabindex') === '-1') continue;
+        // A hidden input carries no control the player meets; every other input does.
+        if (node.tagName === 'INPUT' && node.type === 'hidden') continue;
+        let decorative = false;
+        for (let n = node; n && n.nodeType === 1; n = n.parentElement) {
+          if (n.getAttribute('aria-hidden') === 'true') { decorative = true; break; }
+        }
+        if (decorative) continue;
+        if (nameOf(node)) { namedCount++; continue; }
+        const cls = typeof node.className === 'string' && node.className.trim()
+          ? `.${node.className.trim().split(/\s+/)[0]}` : '';
+        nameless.push(`${node.tagName.toLowerCase()}${node.id ? `#${node.id}` : cls}`);
+      }
+      check(
+        'a11y.everyControlIsNamed',
+        nameless.length === 0,
+        nameless.slice(0, 6).join(' | ') || `${namedCount} controls carry an accessible name`,
+      );
+    }
 
     if (single && handButtons.length) {
       const before = app.state.damage;
@@ -4253,13 +6190,154 @@ async function runSmoke() {
     check('ui.jesterTray', $$('#jester-tray .card').length === 2, $$('#jester-tray .card').length);
     check('ui.cardBacks', backs().length >= 4, backs().map((b) => b.id).join(','));
 
-    // Deselect button: enabled only while something is selected, and it deselects.
-    const firstSel = $('#hand .card');
-    if (firstSel) {
-      firstSel.click();
-      check('ui.deselectEnabled', $('#btn-deselect').disabled === false, $('#btn-deselect').textContent);
-      $('#btn-deselect').click();
-      check('ui.deselectClears', $('#btn-deselect').disabled === true && app.selected.size === 0, null);
+    // Deselect is gone, so the two remaining ways out of a selection must both work: tap the card
+    // again, or tap the felt. Re-query after every tap — render() replaces the card nodes, so a
+    // captured element is detached and its classList remembers a state the page no longer has
+    // (that stale node is what made the first version of this check fail while the UI was fine).
+    {
+      const firstCard = () => $('#hand .card');
+      let el = firstCard();
+      if (el) {
+        el.click();
+        check('ui.cardTapSelects', app.selected.size === 1 && firstCard().classList.contains('is-selected'), `selected=${app.selected.size}`);
+        el = firstCard();
+        el.click();
+        check('ui.cardTapDeselects', app.selected.size === 0 && !firstCard().classList.contains('is-selected'), `selected=${app.selected.size}`);
+        el = firstCard();
+        el.click();
+        check('ui.deselectGone', !$('#btn-deselect') && Boolean($('#btn-confirm')) && Boolean($('#btn-yield')), 'no node, Play and Yield present');
+        $('#board').click();
+        check('ui.feltTapClears', app.selected.size === 0 && !firstCard().classList.contains('is-selected'), `selected=${app.selected.size}`);
+      }
+      app.selected.clear();
+      render();
+    }
+    // yield asks first
+    {
+      // The same field the cancel check reads afterwards: app.seq IS this client's view of the server seq,
+      // and state carries none. Comparing coop.seq (0 in solo) with it read as "went backwards".
+      const seqBefore = (app.state && app.state.seq != null ? app.state.seq : app.seq);
+      const ybtn = $('#btn-yield');
+      if (ybtn) ybtn.click();
+      const overlay = $('#overlay-root') && $('#overlay-root').firstChild;
+      const txt = overlay ? (overlay.textContent || '') : '';
+      check('ui.yieldAsksFirst', /Yield this turn\?/.test(txt), txt.slice(0,80));
+      // The sheet must name the ONE card that is hitting you, with its number: "the royal" is a class,
+      // and a player about to take 20 is looking at a specific King. Reconstructed the way the sheet
+      // builds it, so a fallback to the word "royal" fails instead of passing quietly.
+      const ey = (app.state && app.state.enemy) || {};
+      const royalLabel = ey.label || (ey.id ? cardLabel(ey.id) : '');
+      // The bill after any shield raised this turn -- the same figure the sheet is meant to print.
+      // The same figure the sheet uses: the engine's incoming damage, shield already applied.
+      const rawAtk = (app.state && (app.state.enemyAttack || app.state.EnemyAttack)) || 0;
+      const royalAtk = app.state && app.state.incoming != null
+        ? Math.max(0, Number(app.state.incoming))
+        : rawAtk;
+      const wantYieldLine = `The ${royalLabel} hits you for ${royalAtk}.`;
+      check(
+        'ui.yieldNamesRoyal',
+        royalAtk > 0 && /^(A|[2-9]|10|J|Q|K)[♠♥♦♣]$/.test(royalLabel) && txt.includes(wantYieldLine),
+        `want "${wantYieldLine}", got "${(txt.match(/The .*?hits you for \d+\./) || [''])[0]}"`,
+      );
+      // Cancel must send nothing. The old check compared a value that does not exist (state carries no seq),
+      // so it compared 0 with 0 and could never fail; and it never clicked Cancel at all (B8/B10). Sequence
+      // comparison is not enough either -- a cancelling bug posts an action the engine then REFUSES (solo
+      // yield does not exist), so seq never moves. The only honest signal is the request itself.
+      const realFetch = window.fetch;
+      let actionPosts = 0;
+      window.fetch = (...args) => {
+        const target = String(args[0]);
+        const method = String((args[1] && args[1].method) || 'GET').toUpperCase();
+        if (method === 'POST' && target.includes('/actions')) actionPosts += 1;
+        return realFetch(...args);
+      };
+      let keepPlaying;
+      let sheetText = '';
+      let closed = true;
+      try {
+        closeOverlay();
+        $('#btn-yield').click();
+        const yieldRoot = $('#overlay-root');
+        sheetText = yieldRoot ? yieldRoot.textContent : '';
+        keepPlaying = yieldRoot
+          ? [...yieldRoot.querySelectorAll('button')].find((b) => /Keep playing/.test(b.textContent))
+          : null;
+        if (keepPlaying) keepPlaying.click();
+        // A cancel that DID send an action would land after this synchronous read; give the POST a moment, or
+        // the check passes on timing rather than on behaviour (the probe proved exactly that).
+        await new Promise((r) => setTimeout(r, 250));
+        closed = !$('#overlay-root') || $('#overlay-root').childElementCount === 0;
+      } finally {
+        // Restored even if a click throws: a leaked wrapper would nest inside every later one.
+        window.fetch = realFetch;
+      }
+      check(
+        'ui.yieldCancelSendsNoAction',
+        /Yield this turn\?/.test(sheetText) && Boolean(keepPlaying) && closed && actionPosts === 0,
+        `sheet=${/Yield this turn\?/.test(sheetText)} cancel=${Boolean(keepPlaying)} closed=${closed} action-posts=${actionPosts}`,
+      );
+      // That cancel closed the sheet; reopen it for the checks below.
+      $('#btn-yield').click();
+      // The shielded case, which is the one the sheet used to get wrong: a royal hitting for 10 against a
+      // shield of 4 costs 6. Step 1 carries `incoming` (the bill) and a zero `step4Required`, because step
+      // 4 has not begun -- reading step4Required here printed 0, and reading the raw attack printed 10.
+      {
+        const saved = { incoming: app.state.incoming, step4Required: app.state.step4Required, enemyAttack: app.state.enemyAttack };
+        const before = (app.state.enemy && app.state.enemy.attack) || 10;
+        app.state.enemyAttack = before;
+        app.state.step4Required = 0;
+        app.state.incoming = Math.max(0, before - 4);
+        $('#btn-yield').click();
+        const sheet = $('#overlay-root') && $('#overlay-root').firstChild;
+        const text = sheet ? (sheet.textContent || '') : '';
+        const want = `hits you for ${Math.max(0, before - 4)}.`;
+        check('ui.yieldShowsTheShieldedBill', text.includes(want), `want "${want}", got "${(text.match(/hits you for \d+\./) || [''])[0]}"`);
+        closeOverlay();
+        app.state.incoming = saved.incoming;
+        app.state.step4Required = saved.step4Required;
+        app.state.enemyAttack = saved.enemyAttack;
+      }
+      // cancel: open a fresh sheet, so this is a real click on a real button rather than a leftover
+      $('#btn-yield').click();
+      const keep = [...document.querySelectorAll('#overlay-root button')].find(b=>/Keep playing/.test(b.textContent));
+      const hadButton = Boolean(keep);
+      if (keep) keep.click();
+      const root = $('#overlay-root');
+      const stillOpen = Boolean(root && (root.firstChild || root.querySelector('.sheet-actions')));
+      check('ui.yieldCancelKeepsTurn', hadButton && !stillOpen, `button=${hadButton} open=${stillOpen}`);
+    }
+    check('ui.yieldSkipsConfirmWhenForced', typeof yieldIsForced === 'function' && yieldIsForced([{type:'yield'}]) === true && yieldIsForced([{type:'play'},{type:'yield'}]) === false, 'predicate');
+    // Forced yield: when the only legal action IS the yield, asking first is noise. Drive the real button
+    // and the real act() path, with fetch intercepted so the proof needs no server: a request must leave
+    // and no sheet may open.
+    {
+      const realFetch = window.fetch;
+      const posted = [];
+      const liveState = structuredClone(app.state || {});
+      window.fetch = (u, o = {}) => {
+        const url = String(u);
+        if (/(\/api\/sessions\/[^/]+\/actions|\/api\/rooms\/[^/]+\/actions)/.test(url) && String(o.method || 'GET').toUpperCase() === 'POST') {
+          posted.push(url);
+          // A no-op answer in the server's own shape: same seq, same board.
+          return Promise.resolve(new Response(JSON.stringify({ seq: app.seq, state: liveState }), {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          }));
+        }
+        return realFetch(u, o);
+      };
+      let sheetOpened = false;
+      try {
+        app.state.legal = [{ type: 'yield' }];
+        const ybtn = $('#btn-yield');
+        if (ybtn) ybtn.click();
+        sheetOpened = Boolean($('#overlay-root') && $('#overlay-root').firstChild);
+        await new Promise((r) => setTimeout(r, 300));
+      } finally {
+        window.fetch = realFetch;
+        if (app.state) app.state.legal = structuredClone(liveState.legal || []);
+      }
+      check('ui.forcedYieldSendsWithoutSheet', !sheetOpened && posted.length === 1, `sheet=${sheetOpened} posts=${posted.length}`);
     }
 
     // History drawer: opens over the board and lists the turn-by-turn log.
@@ -4280,6 +6358,69 @@ async function runSmoke() {
       log.getAttribute('role') === 'log' && log.getAttribute('aria-live') === 'polite',
       `${log.getAttribute('role')}/${log.getAttribute('aria-live')}`,
     );
+    // The hand-off line (A7) is a second line under the play it explains, not an entry of
+    // its own. A seeded game cannot be steered to the moment (1.92 a game), so the drawer
+    // is driven with the shape of the committed fixture's log and the real render path:
+    // this proves the wiring and the row, while the sentence itself is unit-tested.
+    {
+      const savedLog = app.state.log;
+      const savedPlayers = app.state.players;
+      app.state.players = [{ seat: 0, name: 'Alfred' }, { seat: 1, name: 'Edith' }];
+      app.state.log = [
+        { turn: 1, type: 'enemy_reveal', cards: ['JS'], seat: 0 },
+        { turn: 1, type: 'play', cards: ['5H'], amount: 5, seat: 0 },
+        { turn: 1, type: 'damage', amount: 5, seat: 0, note: 'total 5' },
+        { turn: 1, type: 'shield', amount: 10, seat: 0 },
+        { turn: 2, type: 'play', cards: ['AC', '3D'], amount: 4, seat: 1 },
+        { turn: 2, type: 'damage', amount: 8, seat: 0, note: 'total 13' },
+        { turn: 2, type: 'defeat', cards: ['JS'], amount: 13, seat: 1, note: 'overkill' },
+        { turn: 3, type: 'recruit', cards: ['7D'], seat: 0 },
+        { turn: 3, type: 'suffer', cards: ['2H'], amount: 2, seat: 1, note: 'paid 2/2' },
+      ];
+      renderHistory(app.state);
+      const handOff = log.querySelector('.hist-left-to');
+      const under = handOff && handOff.parentElement ? handOff.parentElement.parentElement : null;
+      check(
+        'ui.historyHandOffLine',
+        Boolean(handOff) && handOff.textContent === 'left the Jack of Spades at 15 — Edith finished it' &&
+          Boolean(under) && under.classList.contains('ev-play') && under.querySelectorAll('.hist-left-to').length === 1,
+        handOff ? `${handOff.textContent} | row=${under ? under.className : 'none'}` : 'no .hist-left-to',
+      );
+      // Copy carries the same events, not the same information: a text log has no
+      // seat dot, so a co-op play row names the finisher here but not the player who
+      // left. The sub-line must still follow the play it explains, indented under it,
+      // or the pasted log disagrees with the drawer.
+      const copiedLines = historyAsText().split('\n');
+      const subLine = '    left the Jack of Spades at 15 — Edith finished it';
+      const at = copiedLines.indexOf(subLine);
+      check(
+        'ui.historyHandOffCopy',
+        at > 0 && copiedLines[at - 1] === '  Played 5♥ — 5 attack' &&
+          copiedLines.filter((line) => line === subLine).length === 1,
+        at > 0 ? `${copiedLines[at - 1]} / ${copiedLines[at]}` : `no sub-line in ${copiedLines.slice(0, 4).join(' | ')}`,
+      );
+      // T1.6: a {cards} row must still read its own words. The drawer drew the chips
+      // with replaceChildren, so a play row read "5♥ — 5 attack" with no "Played".
+      // This is the real DOM, so it is the check a returning replaceChildren fails.
+      const prefixed = [
+        ['enemy_reveal', 'Enemy appears:'],
+        ['play', 'Played'],
+        ['defeat', 'Defeated'],
+        ['recruit', 'joins your deck'],
+        ['suffer', 'Forfeited'],
+      ];
+      for (const [kind, words] of prefixed) {
+        const row = log.querySelector(`.ev-${kind}`);
+        check(
+          `ui.historyPrefix.${kind}`,
+          Boolean(row) && row.textContent.includes(words),
+          row ? row.textContent.trim() : 'no row',
+        );
+      }
+      app.state.log = savedLog;
+      app.state.players = savedPlayers;
+      renderHistory(app.state);
+    }
     $('#history-close').click();
     check('ui.historyCloses', $('#history-drawer').hidden === true, null);
 
@@ -4314,6 +6455,30 @@ async function runSmoke() {
     openSettings();
     check('ui.settingsBackSelect', Boolean($('#settings-back')) && $('#settings-back').options.length >= 4, $('#settings-back') ? $('#settings-back').options.length : 0);
     check('ui.settingsPreview', Boolean($('#settings-sheet .preview img')), $$('#settings-sheet .preview img').length);
+    // The two felts (D-93): cobalt is the default, green is one click away, and the
+    // switch repaints without a reload.
+    openSettings();
+    check('ui.feltDefault', document.body.dataset.felt === 'cobalt', document.body.dataset.felt);
+    check('ui.settingsFeltChoices', $$('#settings-sheet .seg[data-felt-id]').length === 2, $$('#settings-sheet .seg[data-felt-id]').length);
+    const feltHex = () => getComputedStyle(document.body).getPropertyValue('--felt').trim();
+    const cobaltHex = feltHex();
+    $('#settings-sheet .seg[data-felt-id="green"]').click();
+    const greenHex = feltHex();
+    $('#settings-sheet .seg[data-felt-id="cobalt"]').click();
+    check('ui.feltSwitches', cobaltHex === '#14294a' && greenHex === '#12312a' && feltHex() === '#14294a', `${cobaltHex}/${greenHex}/${feltHex()}`);
+    {
+      // A save from before D-94 still carries the removed rule. Loading it must drop the key, not keep a
+      // dead switch in the settings a player could turn back on.
+      const saved = localStorage.getItem('regicide.prefs');
+      localStorage.setItem('regicide.prefs', JSON.stringify({ rules: { allowSoloYield: true }, felt: 'cobalt' }));
+      loadPrefs();
+      const dropped = !('allowSoloYield' in (app.prefs.rules || {}));
+      if (saved === null) localStorage.removeItem('regicide.prefs');
+      else localStorage.setItem('regicide.prefs', saved);
+      loadPrefs();
+      check('ui.legacySoloYieldDropped', dropped, JSON.stringify(app.prefs.rules));
+    }
+    check('ui.feltStampsBody', document.body.dataset.felt === 'cobalt', document.body.dataset.felt);
     closeOverlay();
     check('ui.menuPreview', Boolean($('#menu-preview .preview img')), $$('#menu-preview .preview img').length);
 
@@ -4328,12 +6493,12 @@ async function runSmoke() {
     }
 
     // A tap selects and must not open a sheet (the zoom is long-press/right-click).
-    if (!$('#btn-deselect').disabled) $('#btn-deselect').click();
+    if (app.selected.size > 0) { app.selected.clear(); render(); }
     const tapCard = $('#hand .card');
     if (tapCard) {
       tapCard.click();
       check('ui.tapSelectsNoSheet', $('#overlay-root').childElementCount === 0 && app.selected.size === 1, app.selected.size);
-      $('#btn-deselect').click();
+      app.selected.clear(); render();
     }
 
     // Choosing a card set picks the back that suits it.
@@ -4344,6 +6509,232 @@ async function runSmoke() {
       check('ui.themePicksBack', $('#settings-back').value === themeInfo('pokemon').defaultBack, $('#settings-back') ? $('#settings-back').value : 'missing');
     }
     closeOverlay();
+
+    // The three exits agree (ruling 2026-11-30): Cancel, Escape and a backdrop click
+    // are all a cancel, and a cancel restores every choice Save would have kept —
+    // "card set at other tables" used to persist on change while the rest restored
+    // only through the Cancel button.
+    {
+      openSettings();
+      const before = { theme: app.prefs.theme, back: app.prefs.back, jesters: [...app.prefs.jokers], tableDeck: app.prefs.tableDeck };
+      const viewSelect = $('#settings-view-deck');
+      viewSelect.value = before.tableDeck === 'mine' ? 'table' : 'mine';
+      viewSelect.dispatchEvent(new Event('change'));
+      check('ui.tableDeckPreviewsLive', app.prefs.tableDeck === viewSelect.value, `${before.tableDeck} -> ${app.prefs.tableDeck}`);
+      const backSelect = $('#settings-back');
+      const otherBack = [...backSelect.options].find((o) => o.value !== before.back);
+      if (otherBack) {
+        backSelect.value = otherBack.value;
+        backSelect.dispatchEvent(new Event('change'));
+      }
+      // The native exit (Escape / closedby) closes the dialog itself; the close
+      // event is queued, so wait for it before asserting on the aftermath.
+      const dlg = $('#settings-sheet');
+      const closed = new Promise((resolve) => dlg.addEventListener('close', resolve, { once: true }));
+      dlg.close();
+      await closed;
+      check(
+        'ui.escapeCancelsSettings',
+        $('#overlay-root').childElementCount === 0
+          && app.prefs.tableDeck === before.tableDeck
+          && app.prefs.back === before.back
+          && app.prefs.theme === before.theme
+          && JSON.stringify(app.prefs.jokers) === JSON.stringify(before.jesters),
+        `deck=${app.prefs.tableDeck} back=${app.prefs.back} root=${$('#overlay-root').childElementCount}`,
+      );
+      // The Cancel button is the third exit and must land in the same place.
+      openSettings();
+      $('#settings-sheet .sheet-actions .ghost').click();
+      check('ui.cancelButtonCloses', $('#overlay-root').childElementCount === 0, $('#overlay-root').childElementCount);
+    }
+
+    // A2.7 - the sound settings, pinned where a player can reach them. Nothing below
+    // listens: node has no localStorage and this harness has no ears, so what is asserted
+    // is the manifest, the URLs it resolves to, the stored preference and the sheet's
+    // draft - the four things a sound setting IS (PLAN-1.1.2-AUDIO §7).
+    {
+      const savedRaw = localStorage.getItem(PREFS_KEY);
+      const readSaved = () => {
+        try { return JSON.parse(localStorage.getItem(PREFS_KEY) || '{}') || {}; } catch { return {}; }
+      };
+      const prefsBefore = JSON.parse(JSON.stringify(app.prefs));
+      const savedMusicBefore = readSaved().music ?? null;
+      const musicBefore = app.prefs.music;
+      const originalSet = app.audio.soundSet();
+
+      // audio.manifest.sets: the file the resolver plays from has the shape it is written
+      // against - version 2, one set that answers every canonical event, and the playlist
+      // at the document root. The root `menu` is the point of the move: the playlist used
+      // to live inside a set, so deleting that set deleted the menu music with it.
+      const manifest = await fetch('/data/audio.json', { cache: 'no-store' })
+        .then((r) => (r.ok ? r.json() : null))
+        .catch(() => null);
+      const setIds = manifest && manifest.sets ? Object.keys(manifest.sets) : [];
+      const unanswered = [];
+      for (const id of setIds) {
+        for (const event of EVENTS) {
+          if (!manifest.sets[id].events || !(event in manifest.sets[id].events)) unanswered.push(`${id}/${event}`);
+        }
+      }
+      const menu = (manifest && manifest.menu) || {};
+      const menuTracks = Array.isArray(menu.tracks) ? menu.tracks : [];
+      const menuMissing = [];
+      for (const track of menuTracks) {
+        const status = track && track.file
+          ? await fetch(`/${track.file}`, { method: 'HEAD' }).then((r) => r.status).catch(() => 0)
+          : 0;
+        if (status !== 200) menuMissing.push((track && track.id) || '?');
+      }
+      check(
+        'audio.manifest.sets',
+        Boolean(manifest) && manifest.version === 2
+          && setIds.length === 1 && setIds[0] === 'classic'
+          && EVENTS.length === 20 && unanswered.length === 0
+          && menu.mode === 'playlist'
+          && Number(menu.volume) > 0 && Number.isFinite(Number(menu.pauseMs))
+          && menuTracks.length === 2 && menuMissing.length === 0,
+        `v${manifest ? manifest.version : 'missing'} sets=${setIds.join(',') || 'none'} unanswered=${unanswered.slice(0, 4).join(',') || 'none'} menu=${menuTracks.length} track(s), missing=${menuMissing.join(',') || 'none'}`,
+      );
+
+      // audio.resolve.classic: every canonical event resolves to a URL, and one of those
+      // URLs is really shipped and really served. The resolver is not believed on its own:
+      // a manifest naming a file nobody committed resolves perfectly and plays silence.
+      // useSet() stores the id and the gain and touches no audio graph, so the set can be
+      // read here without stopping a cue.
+      const resolveSet = (id) => {
+        app.audio.useSet(id);
+        const miss = [];
+        let url = '';
+        for (const event of EVENTS) {
+          const cue = app.audio.cue(event);
+          const first = cue && cue.takes[0] && cue.takes[0][0];
+          if (!first || !first.url) miss.push(event);
+          else if (!url) url = first.url;
+        }
+        return { miss, url };
+      };
+      {
+        const { miss, url } = resolveSet('classic');
+        const status = url ? await fetch(url, { method: 'HEAD' }).then((r) => r.status).catch(() => 0) : 0;
+        check(
+          'audio.resolve.classic',
+          miss.length === 0 && Boolean(url) && status === 200,
+          `${EVENTS.length - miss.length}/${EVENTS.length} resolve${miss.length ? ` (missing ${miss.slice(0, 3).join(',')})` : ''}; ${url || 'no url'} -> ${status}`,
+        );
+      }
+      app.audio.useSet(originalSet);
+
+      // audio.setting.preview: the sheet's sound rows preview live and Cancel puts the
+      // saved state back. With one set left there is no set switch to audition, so the row
+      // with a live effect is Menu music: the playlist is at the manifest root, so the row
+      // is enabled again and its switch is a real control - off silences the playlist at
+      // once, on starts it again at the track it stopped on, and neither writes storage.
+      // Cancel then restores the saved switch.
+      openSettings();
+      const musicRow = $$('#settings-sheet .setting-row')
+        .find((row) => /^Menu music/.test((row.querySelector('.setting-name') || {}).textContent || ''));
+      const musicSwitch = musicRow ? musicRow.querySelector('.switch') : null;
+      const savedDuringDraft = readSaved().music ?? null;
+      // The smoke is sitting on a board, where D-109 keeps the playlist off, so the two
+      // clicks are made against the screen rule the row obeys - a home screen under the
+      // sheet. The Cancel half below runs against the real rule.
+      // The volume slider is the other live row: setVolume() writes the master gain, so
+      // what is asserted is that the drag reaches the manager and Cancel puts the saved
+      // level back. The removed set row is asserted absent - a check for a deleted control
+      // would be a lie.
+      const volumeInput = $('#settings-sheet input[type="range"]');
+      const volumeBefore = app.audio.volume;
+      const volumeTarget = Number(Math.abs(volumeBefore - 0.3) < 0.01 ? 0.55 : 0.3).toFixed(2);
+      const volumeDuringDraft = (() => {
+        if (!volumeInput) return null;
+        volumeInput.value = volumeTarget;
+        volumeInput.dispatchEvent(new Event('input'));
+        return app.audio.volume;
+      })();
+      const setControls = $$('#settings-sheet [data-sound-set]').length;
+      const realScreen = screenOwnsMusic;
+      screenOwnsMusic = true;
+      const hearsMusic = Boolean(app.prefs.sound);
+      // The index is session state: a stop must not rewind the playlist.
+      const indexDuringDraft = app.audio.musicIndex;
+      const switchSaid = [];
+      if (musicSwitch) {
+        app.audio.startMenuMusic();
+        musicSwitch.click();
+        switchSaid.push(app.audio.musicWanted);
+        musicSwitch.click();
+        switchSaid.push(app.audio.musicWanted);
+      }
+      screenOwnsMusic = realScreen;
+      const switchExpected = musicBefore ? [false, hearsMusic] : [hearsMusic, false];
+      $('#settings-sheet .sheet-actions .ghost').click();
+      const musicWantedAfter = app.audio.musicWanted;
+      const musicWantedExpected = Boolean(musicBefore && app.prefs.sound && screenOwnsMusic);
+      const volumeAfterCancel = app.audio.volume;
+      check(
+        'audio.setting.preview',
+        Boolean(musicSwitch) && musicSwitch.disabled === false
+          && musicSwitch.getAttribute('aria-checked') === String(Boolean(musicBefore))
+          && JSON.stringify(switchSaid) === JSON.stringify(switchExpected)
+          && app.audio.musicIndex === indexDuringDraft
+          && musicWantedAfter === musicWantedExpected
+          && savedDuringDraft === savedMusicBefore
+          && app.prefs.music === musicBefore
+          && app.audio.soundSet() === originalSet
+          && setControls === 0
+          && Boolean(volumeInput)
+          && volumeDuringDraft === Number(volumeTarget)
+          && volumeAfterCancel === volumeBefore,
+        `switch=${musicSwitch ? `enabled=${!musicSwitch.disabled} ${musicSwitch.getAttribute('aria-checked')}` : 'missing'}, clicks said ${JSON.stringify(switchSaid)} (want ${JSON.stringify(switchExpected)}; sound=${app.prefs.sound} screen=${realScreen}), saved stayed ${savedDuringDraft}, music after cancel ${musicWantedAfter} (want ${musicWantedExpected}), set controls ${setControls} (want 0), volume ${volumeBefore} -> ${volumeDuringDraft} (want ${volumeTarget}) -> ${volumeAfterCancel} after cancel`,
+      );
+
+      // audio.setting.persists: Save writes the preference and a reload reads it back.
+      // The Music switch is the last sound preference left - the set row and its pref are
+      // gone (D-111) - and loadPrefs() IS the reload: the whole of what boot() takes from
+      // storage.
+      openSettings();
+      const saveRow = $$('#settings-sheet .setting-row')
+        .find((row) => /^Menu music/.test((row.querySelector('.setting-name') || {}).textContent || ''));
+      const saveSwitch = saveRow ? saveRow.querySelector('.switch') : null;
+      if (saveSwitch) saveSwitch.click();
+      $('#settings-sheet .sheet-actions .primary').click();
+      const wantMusic = !musicBefore;
+      const savedNow = readSaved().music ?? null;
+      // Stale the in-memory copy on purpose: the value has to come back out of storage.
+      app.prefs.music = musicBefore;
+      loadPrefs();
+      check(
+        'audio.setting.persists',
+        Boolean(saveSwitch) && savedNow === wantMusic && app.prefs.music === wantMusic,
+        `saved music=${savedNow} (want ${wantMusic}), reloaded ${app.prefs.music}`,
+      );
+
+      // audio.oldset.ignored: an upgraded 1.1.1 save still holds `soundSet: 'refresh'`.
+      // The key is dead now, so loadPrefs() drops it rather than crashing the sheet, and the
+      // one shipped set is still what answers every canonical event.
+      localStorage.setItem(PREFS_KEY, JSON.stringify({ ...readSaved(), soundSet: 'refresh' }));
+      loadPrefs();
+      const classic = resolveSet('classic');
+      const staleSetDropped = !('soundSet' in app.prefs);
+      check(
+        'audio.oldset.ignored',
+        staleSetDropped && classic.miss.length === 0,
+        `stored soundSet dropped=${staleSetDropped}, ${EVENTS.length - classic.miss.length}/${EVENTS.length} resolve${classic.miss.length ? ` (missing ${classic.miss.slice(0, 3).join(',')})` : ''}`,
+      );
+
+      // Put the storage, the prefs and the live set back the way this block found them:
+      // everything below runs against the player's own set.
+      if (savedRaw === null) localStorage.removeItem(PREFS_KEY);
+      else localStorage.setItem(PREFS_KEY, savedRaw);
+      app.prefs = prefsBefore;
+      try {
+        app.audio.setSoundSet(originalSet);
+      } catch {
+        /* no set is silence; the checks above have already said so */
+      }
+      applyPrefs();
+      render();
+    }
 
     // The action-bar Jester asks before spending the card.
     if ($('#btn-jester') && !$('#btn-jester').hidden) {
@@ -4367,12 +6758,21 @@ async function runSmoke() {
     const brand = document.querySelector('.brand-text small');
     const brandText = brand ? brand.textContent : '';
     check('ui.modeLabelMulti', /^multi\s/i.test(brandText) && /v\d+\.\d+\.\d+/.test(brandText), brandText);
-    check(
-      'ui.topbarLean',
-      ['btn-history', 'btn-rules'].every((id) => Boolean($(`#${id}`)))
-        && ['btn-settings', 'btn-leaderboard'].every((id) => !$(`#${id}`)),
-      null,
-    );
+    // The bar is three controls and the third one is state-dependent (operator, item 4): History in a
+    // run, Sign In on the menu. Existence is not the contract — visibility is.
+    {
+      const inRun = Boolean(app.state || coop.code);
+      const hist = $('#btn-history');
+      const door = $('#btn-signin');
+      check(
+        'ui.topbarLean',
+        ['btn-history', 'btn-rules'].every((id) => Boolean($(`#${id}`)))
+          && ['btn-settings', 'btn-leaderboard'].every((id) => !$(`#${id}`))
+          && hist.hidden === !inRun
+          && door.hidden === inRun,
+        `run=${inRun} historyHidden=${hist.hidden} signinHidden=${door.hidden}`,
+      );
+    }
 
     // The Jester face is a catalogue, not a per-set file: pick one and both
     // Jesters on the board show it.
@@ -4407,7 +6807,7 @@ async function runSmoke() {
       if (inPay) {
         app.selected.clear();
         const owed = paymentLeft(s4);
-        const small = [...(s4.hand || [])].sort((a, b) => a.value - b.value);
+        const small = (s4.hand || []).toSorted((a, b) => a.value - b.value);
         const staged = [];
         let sum = 0;
         for (const c of small) {
@@ -4456,6 +6856,14 @@ async function runSmoke() {
           zoomed && zoomed.getAttribute('src'),
         );
         check('ui.jesterZoomNoOverlay', !$('#zoom-sheet .card .card-body'), null);
+        // The zoom face is cardElement's default path, so it is the check that the lazy
+        // default did not flip when the hand and the royal went eager: the deck-stack
+        // back goes through backCard, which was never touched.
+        check(
+          'ui.zoomFaceStillLazy',
+          Boolean(zoomed) && zoomed.getAttribute('loading') === 'lazy',
+          zoomed ? `loading="${zoomed.getAttribute('loading')}"` : 'no zoom face',
+        );
         closeOverlay();
       }
       board.jokers = before;
@@ -4491,7 +6899,7 @@ async function runSmoke() {
 
     // On a phone the selected cards appear readable above the play button.
     if (window.matchMedia('(max-width: 559px)').matches) {
-      if (!$('#btn-deselect').disabled) $('#btn-deselect').click();
+      if (app.selected.size > 0) { app.selected.clear(); render(); }
       const first = $('#hand .card');
       if (first) first.click();
       const peeked = $$('#peek .peek-card').length;
@@ -4518,6 +6926,8 @@ async function runSmoke() {
       Boolean($('#rules-sheet')) && $('#rules-sheet').textContent.includes('Suit powers'),
       null,
     );
+    // The video lives in the rules sheet, not in the menu (D-3): the menu is the product, the sheet is
+    // where a player who wants a video goes looking. Keep the assertion, keep the reason with it.
     const rulesVideo = $('#rules-sheet a[href*="youtube.com/watch?v=gfVkRaT9ZkY"]');
     check(
       'ui.rulesVideo',
@@ -4611,9 +7021,121 @@ async function runSmoke() {
         return false;
       }
     });
-  check('perf.noExternalRequests', external.length === 0, external.slice(0, 3).join(','));
+  // Cloudflare's edge injects its cookieless page-view beacon into HTML responses for BROWSERS
+  // (not for a plain curl — a probe without Sec-Fetch-* headers reads clean and is wrong). It is not
+  // ours and cannot be removed from the page, so it is allowed BY NAME here and disclosed in
+  // /privacy. Anything else from another origin still fails the gate.
+  const BEACON = /^https:\/\/static\.cloudflareinsights\.com\//;
+  const unexpected = external.filter((name) => !BEACON.test(name));
+  check('perf.noExternalRequests', unexpected.length === 0, unexpected.slice(0, 3).join(','));
+  check('perf.cloudflareBeaconNamed', external.every((name) => BEACON.test(name)),
+    external.length ? `${external.length} beacon request(s), disclosed in /privacy` : 'no beacon injected');
 
   const newErrors = consoleErrors.slice(startErrors.length);
+
+    // Sign-in is optional and host-dependent, so the smoke asserts the CONTRACT rather than a mock:
+    // /api/me answers, the door agrees with it, and it lives on the MENU only — during a run the
+    // third control is History (operator, 2026-11-27). The in-run half is asserted where a run is
+    // live (`ui.runMenuNoSignIn`, `ui.topbarHistoryInRun`); this half needs the menu, so it goes
+    // home first rather than assuming where the previous section left the app.
+    {
+      const me = await api('/api/me', { method: 'GET' }).then((r) => r.body).catch(() => null);
+      check('auth.meAnswers', Boolean(me) && typeof me.enabled === 'boolean', me ? JSON.stringify(me).slice(0, 60) : 'no answer');
+      if (app.state || coop.code) await abandonGame();
+      await new Promise((r) => setTimeout(r, 200));
+      const door = $('#btn-signin');
+      check('auth.doorMatchesHost', Boolean(door) && door.hidden === !(me && me.enabled), `hidden=${door ? door.hidden : 'missing'} enabled=${me && me.enabled}`);
+      // The record is behind sign-in, so the reachable assertion here is the door: signed out, the
+      // endpoint refuses, and it is the same five-row table when it answers. The row building itself is
+      // unit-tested in src/test/js/ui.test.mjs.
+      {
+        let ok = false;
+        let note = '';
+        try {
+          const r = await fetch('/api/account/stats', { headers: { accept: 'application/json' } });
+          const body = await r.json().catch(() => ({}));
+          // Signed out on a host with sign-in: 401. A host with sign-in switched off answers 200 with
+          // enabled:false and no record, which is the same promise seen from the other side.
+          ok = r.status === 401 || (r.status === 200 && body.enabled === false && !body.stats);
+          note = `${r.status} enabled=${body.enabled}`;
+        } catch {
+          note = 'request failed';
+        }
+        check('auth.statsRefusedSignedOut', ok, note);
+      }
+      check('auth.historyHiddenOnMenu', $('#btn-history').hidden, `history hidden=${$('#btn-history').hidden}`);
+      if (me && me.enabled) {
+        check('auth.doorNamesTheAccount', door.textContent.trim() === (me.signedIn ? `Signed in as ${me.name}` : 'Sign In'), door.textContent.trim());
+      }
+    }
+
+    // The two legal pages are linked from the Google consent screen and from Credits, so a build
+    // that stops serving them breaks sign-in verification, not just a link. Fetch them, don't
+    // trust the markup.
+    {
+      for (const [path, name] of [['/privacy', 'legal.privacyServed'], ['/terms', 'legal.termsServed']]) {
+        const status = await fetch(path, { method: 'GET' }).then((r) => r.status).catch(() => 0);
+        check(name, status === 200, `${path} -> ${status}`);
+      }
+      const credits = await fetch('/app.js').then((r) => r.text()).catch(() => '');
+      {
+        // The account mark is an asset and a label, not a glyph: ADR-016 names the file, and a font emoji
+        // is not it. Fetch it so a missing asset fails here rather than in the hall.
+        const status = await fetch('/img/brand/jester-cap.svg', { method: 'GET' }).then((r) => r.status).catch(() => 0);
+        check('ui.accountCapIsAnAsset', status === 200, `/img/brand/jester-cap.svg -> ${status}`);
+
+        // Beside the name, not above it: the player reported the cap sitting on its own line, which reads
+        // as a picture over a name rather than one identity. Measured, because a CSS regression is
+        // invisible to every other check.
+        const probe = el('table', { class: 'lb-table' });
+        const row = el('tr', {});
+        const cell = el('td', { class: 'name' },
+          el('img', { class: 'account-cap', src: '/img/brand/jester-cap.svg', alt: '', width: '16', height: '16' }),
+          el('span', { text: 'Kevin' }));
+        row.append(cell);
+        probe.append(el('tbody', {}, row));
+        probe.style.position = 'absolute';
+        probe.style.left = '-9999px';
+        document.body.append(probe);
+        const imgBox = cell.querySelector('img').getBoundingClientRect();
+        const nameBox = cell.querySelector('span').getBoundingClientRect();
+        probe.remove();
+        // Same line means the name starts where the cap ends, and their centres agree.
+        const beside = nameBox.left >= imgBox.right - 1 && Math.abs((imgBox.top + imgBox.height / 2) - (nameBox.top + nameBox.height / 2)) <= Math.max(4, imgBox.height / 2);
+        check('ui.accountCapBesideTheName', beside, `cap ${Math.round(imgBox.top)}-${Math.round(imgBox.bottom)} name ${Math.round(nameBox.top)}-${Math.round(nameBox.bottom)}`);
+      }
+      check('legal.creditsLinksPolicies', credits.includes("href=\"/privacy\"") && credits.includes("href=\"/terms\""));
+    }
+
+  // The co-op menu is a different list from a solo run's: no Restart (the table's deal is shared), no
+  // Abandon (the room outlives the run), but a way to leave the table. It was never asserted, so a solo
+  // rule could have leaked into a room and nothing would have said so.
+  {
+    let coopCode = '';
+    try {
+      const r = await api('/api/rooms', { method: 'POST', body: JSON.stringify({ theme: 'simple' }) });
+      coopCode = (r.body && r.body.code) || '';
+    } catch {
+      coopCode = '';
+    }
+    if (!coopCode) {
+      check('ui.menuCoopExactly', false, 'could not create a room');
+    } else {
+      await enterRoom(coopCode, new URLSearchParams({ room: coopCode }));
+      await new Promise((r) => setTimeout(r, 900));
+      $('#btn-nav').click();
+      await new Promise((r) => setTimeout(r, 300));
+      const labels = [...document.querySelectorAll('#nav-sheet button')]
+        .map((b) => b.textContent.trim())
+        .filter((t) => t && t !== 'Close' && !/^(Copy|copy)/.test(t));
+      const want = ['History', 'Rules', 'Settings', 'Credits & asset sources', 'Leave the table'];
+      check('ui.menuCoopExactly', labels.join('|') === want.join('|'), `got ${labels.join('|')}`);
+      closeOverlay();
+      if (typeof leaveTableAndMenu === 'function') await leaveTableAndMenu();
+      await new Promise((r) => setTimeout(r, 300));
+    }
+  }
+
   check('console.noErrors', newErrors.length === 0, newErrors.slice(0, 3).join(' | '));
 
   return finishSmoke(checks);
@@ -4669,6 +7191,7 @@ window.__regicide = {
   state: () => app.state,
   prefs: () => app.prefs,
   selected: () => [...app.selected],
+  yieldIsForced: yieldIsForced,
   // The room's sequence, for the reveal-pace check: it is the one number that says
   // "the table moved", and the browser test must compare it with the panel on screen.
   roomSeq: () => coop.seq,
@@ -4789,6 +7312,41 @@ async function runCoopSmoke() {
         suit ? `${marked}/${own} ${suit} cards marked` : 'no suit immunity',
       );
     }
+    // B11: co-op hides the enemy head row, so #immunity-badge never draws here — the
+    // royal itself must wear the block. While the immunity holds the mark is on the
+    // royal. The smoke cannot force a Jester into a hand, so for the broken half it
+    // feeds the renderer the state the server would send after one (the same
+    // projection trick as the bot-seat label) and the mark must still be there,
+    // struck through.
+    {
+      render();
+      const suit = coop.state.enemy && coop.state.enemy.suit !== 'none' ? coop.state.enemy.suit : null;
+      const markNow = document.querySelector('#enemy-card .royal-immunity');
+      // The mark means "this power is disabled" (operator correction, 2026-12-01): while the
+      // royal's immunity WORKS the disabled powers are the player's matching suit and the hand
+      // cards carry the mark, so the royal wears nothing. It appears on the royal only once a
+      // Jester disables the royal's own power.
+      check(
+        'coop.royalImmunityUnmarkedWhileWorking',
+        !suit || coop.state.immunityCancelled || !markNow,
+        suit ? (markNow ? 'mark on the royal while its immunity works' : 'royal unmarked, correct') : 'no suit immunity',
+      );
+      if (suit && !coop.state.immunityCancelled) {
+        const saved = coop.state.immunityCancelled;
+        coop.state.immunityCancelled = true;
+        render();
+        const broken = document.querySelector('#enemy-card .royal-immunity.power-broken');
+        check(
+          'coop.royalImmunityBrokenShown',
+          Boolean(broken) && /disabled/.test(broken.title || ''),
+          broken ? broken.title : 'broken mark missing',
+        );
+        coop.state.immunityCancelled = saved;
+        render();
+      } else {
+        check('coop.royalImmunityBrokenShown', true, 'no live suit block to break');
+      }
+    }
     check('coop.railShowsTable', $$('#seats .seat').length === 2, $$('#seats .seat').length);
 
     const legal = (coop.state && coop.state.legal) || [];
@@ -4872,27 +7430,28 @@ async function runCoopSmoke() {
       const active = coop.state ? coop.state.activeSeat : -1;
       const other = ((coop.room && coop.room.seats) || []).find((x) => x.seat !== active);
       if (other) {
+        // Everything below runs synchronously, on purpose. The check used to await between
+        // covering the seat and reading the bar, and a state frame landing in one of those
+        // awaits could hand the turn to the seat just covered — then the bar correctly said
+        // "Discard 3 · 7 damage left" and both checks failed. It reproduced under load in
+        // Gecko as reliably as it passed idle, which is the signature of a harness race
+        // rather than a UI bug. A browser is single-threaded, so with no await between the
+        // switch, the click and the read, no frame can interleave and the assertion is
+        // deterministic.
         coop.seat = other.seat;
-        // The preceding action can still be settling; a click during that window is a
-        // harness race, not a selection bug.
-        await waitFor(() => !app.busy, 2000);
         app.selected.clear();
         render();
         const card = document.querySelector('#hand .card');
-        if (card) card.click();
-        await waitFor(() => app.selected.size === 1, 2000);
-        // A frame can arrive between the seat switch and the click; the waiting copy is
-        // the thing under test, so let it settle before reading it.
-        await waitFor(() => {
-          const b = document.querySelector('#btn-confirm');
-          return Boolean(b) && /^Waiting for \S/.test(b.textContent);
-        }, 2000);
+        if (card) card.click(); // the handler re-renders synchronously
         const confirm = document.querySelector('#btn-confirm');
         const text = confirm ? confirm.textContent : '';
         check('coop.waitingPlayDisabled', Boolean(confirm) && confirm.disabled === true, text);
         check('coop.waitingNamesTheActor', /^Waiting for \S/.test(text), text);
         check('coop.waitingNoComboError', !/10 or less|cannot|no legal|combo/i.test(text), text);
         check('coop.waitingSelectionStillWorks', app.selected.size === 1, app.selected.size);
+        // Scope the pass to the assertion above: the covered seat must not hold the turn.
+        check('coop.waitingSeatWasNotActive', other.seat !== (coop.state ? coop.state.activeSeat : -1),
+          `seat ${other.seat} active ${coop.state && coop.state.activeSeat}`);
         app.selected.clear();
         coop.seat = mine;
         render();
@@ -4964,7 +7523,7 @@ async function runCoopSmoke() {
     // so it feeds the renderer the projection the server would send and checks the word
     // it draws: the seat state must say "bot", not the name of a person.
     {
-      const savedSeats = JSON.parse(JSON.stringify((coop.room && coop.room.seats) || []));
+      const savedSeats = structuredClone((coop.room && coop.room.seats) || []);
       if (coop.room && savedSeats.length > 1) {
         coop.room.seats[1].bot = true;
         render();
@@ -5254,10 +7813,19 @@ async function runCoopSmoke() {
       check('coop.pollOpen', Boolean(coop.poll) && typeof coop.poll === 'object' && coop.poll.stopped === false, typeof coop.poll);
     }
     stopUpdates();
+    // A transport blip is 'reconnecting', and it is visible without claiming the seat
+    // is gone: the chip offers no retry because the stream is already retrying (T1.2).
+    coop.status = 'reconnecting';
+    renderConnChip();
+    const chip = $('#conn-chip');
+    check(
+      'coop.reconnectingChip',
+      Boolean(chip) && chip.hidden === false && /Reconnecting/.test(chip.textContent) && !chip.querySelector('button'),
+      chip && chip.textContent,
+    );
     // And when it gives up, the board says so instead of going quiet.
     coop.status = 'offline';
     renderConnChip();
-    const chip = $('#conn-chip');
     check('coop.pollOfflineChip', Boolean(chip) && chip.hidden === false && /stopped answering/.test(chip.textContent), chip && chip.textContent);
     coop.status = '';
     renderConnChip();
@@ -5322,6 +7890,27 @@ async function runCoopSmoke() {
       check('coop.endSheetClosedIsHidden', hiddenWhenClosed, hiddenWhenClosed ? 'closed group display:none' : 'closed group still laid out');
       closeOverlay();
     }
+
+    // 8. T1.2: a room the server ends clears the room and returns to the menu. Nothing
+    // took this player's chair, so it must not be the lost-seat screen, and the
+    // credential goes with the room (ROOM_GONE), not with a "seat gone" verdict.
+    {
+      // Step 7 deliberately lost the seat; this read is a fresh one on the same tab.
+      coop.status = '';
+      await refreshRoom();
+      renderRoomScreen();
+      await startUpdates(() => renderRoomScreen());
+      const cancelled = await rawApi('POST', `/api/rooms/${code}/cancel`, undefined, {
+        'X-Regicide-Seat': `0:${hostToken}`,
+      });
+      check('coop.cancelAccepted', cancelled.status === 200, cancelled.status);
+      await waitFor(() => $('#setup').hidden === false, 5000);
+      check(
+        'coop.roomEndedReturnsToMenu',
+        $('#setup').hidden === false && $('#lobby').hidden === true && coop.code === '' && coop.token === '',
+        `setup-hidden=${$('#setup').hidden} lobby-hidden=${$('#lobby').hidden} code=${coop.code} token=${coop.token}`,
+      );
+    }
     await rawApi('DELETE', `/api/rooms/${code}`, undefined, { 'X-Regicide-Seat': `0:${hostToken}` });
   } catch (err) {
     check('coop.smokeException', false, String(err && err.stack ? err.stack : err).slice(0, 400));
@@ -5374,15 +7963,49 @@ async function runSeatsSmoke() {
     const dead = await rawApi('GET', `/api/rooms/${code}`, undefined, { 'X-Regicide-Seat': `1:${guest.token}` });
     check('seats.kickedTokenIsDead', dead.status === 401, dead.status);
 
-    // 3. Add a bot, which is a seat like any other, then deal.
+    // 3. Add a bot, which is a seat like any other, then deal. Since 1.0.0 there is one
+    //    bot and nothing to choose, so the smoke asserts the absence of the ladder: no
+    //    picker, no strength named in the lobby, no level in any projection.
+    const picker = document.querySelector('#bot-level');
+    check('seats.noBotLevelPicker', !picker, picker ? 'picker present' : 'absent');
     const added = await addBot();
     check('seats.addBot', added.botSeat === 1 && (added.room.seats || []).some((x) => x.seat === 1 && x.bot), added.botSeat);
+    const rail = JSON.stringify(added.room || {});
+    check('seats.noBotLevelInLobby', !/botLevel|King bot|Queen bot|Jack bot/i.test(rail), rail.slice(0, 160));
+    await refreshRoom();
+    renderRoomScreen();
+    // Read the state chip itself, not the row's textContent: names and states are
+    // concatenated without separators, so a word-boundary test on the whole list fails on
+    // "Giselabot" even when the chip says exactly "bot".
+    const chips = [...document.querySelectorAll('.lobby-seat .seat-state')].map((n) => n.textContent);
+    check('seats.botReadsAsPlainBot', chips.includes('bot'), chips.join('|'));
     await startGame();
     check('seats.dealt', Boolean(coop.state) && coop.state.numPlayers === 2, coop.state && coop.state.numPlayers);
+    await refreshRoom();
+    const dealtRail = JSON.stringify(coop.room || {});
+    check('seats.botLevelHiddenWhenDealt', !/botLevel/i.test(dealtRail), dealtRail.slice(0, 160));
 
     // 4. Covering a bot seat keeps the host's own identity, and the menu offers the way
     //    back even though the server no longer sees this tab as the host.
+    //
+    //    A selection belongs to one hand: seed one from the hand that is actually on
+    //    screen, so the "it was cleared" assertion has something to prove. Seeding it
+    //    directly rather than clicking, because a reveal may own the table at this point
+    //    and the click would be swallowed — that plumbing is covered by ui.selectionMarksCard.
+    {
+      // The clearing logic does not care whether the id is real, so seed a real one when
+      // there is a hand and a placeholder when the board has not landed yet. Either way the
+      // assertion has something to prove, which is the point of not making it conditional.
+      const hand = (app.state && app.state.hand) || [];
+      app.selected.add(hand.length ? hand[0].id : 'AS');
+      render();
+      check('seats.selectionBeforeCover', app.selected.size === 1, app.selected.size);
+    }
     await takeSeat(1);
+    // takeSeat adopts the state and the next frame redraws; the clearing lives in
+    // renderRoomScreen, so render before asserting what the player sees.
+    renderRoomScreen();
+    check('seats.selectionClearedOnCover', app.selected.size === 0, app.selected.size);
     check('seats.covering', coop.seat === 1 && coveringSeat(), `${coop.seat}/${coveringSeat()}`);
     openNav();
     const returnBtn = [...document.querySelectorAll('#overlay-root .sheet button')].find((b) => /Return to your own seat/.test(b.textContent || ''));
@@ -5394,6 +8017,48 @@ async function runSeatsSmoke() {
     closeOverlay();
     await returnToOwnSeat().catch(() => null);
     check('seats.returned', coop.seat === 0 && !coveringSeat() && (coop.state ? coop.state.viewerSeat === 0 : false), coop.seat);
+
+    // T2.4: a table whose saved state is behind says so, and the write that catches it up
+    // takes the line away. A browser cannot fill the server's 256-deep queue, so the flag
+    // arrives through the same adopt() every answer and frame uses; the server half is
+    // TestDroppedSnapshotTellsTheSeatAndTheNextSnapshotClearsIt.
+    {
+      // The stream is live and a bot may act: a real frame adopting a clean room between
+      // the two reads would clear the flag out from under the assertion.
+      stopUpdates();
+      try {
+        const quiet = { code: coop.code, seat: coop.seat, seq: coop.seq, lobby: false, room: coop.room };
+        adopt({ ...quiet, stateBehind: true });
+        renderRoomScreen();
+        const notice = $('#save-chip');
+        check(
+          'seats.stateBehindNotice',
+          Boolean(notice) && notice.hidden === false && notice.textContent === STATE_BEHIND_NOTICE,
+          notice ? `hidden=${notice.hidden} text="${notice.textContent}"` : 'no notice',
+        );
+        // A spectator holds no seat and is not owed the table's save state, even if a
+        // payload said otherwise.
+        coop.seat = -1;
+        adopt({ ...quiet, seat: -1, spectator: true, stateBehind: true });
+        renderRoomScreen();
+        check(
+          'seats.stateBehindHiddenForSpectator',
+          Boolean(notice) && notice.hidden === true,
+          notice ? `hidden=${notice.hidden} seat=${coop.seat}` : 'no notice',
+        );
+        // The catch-up write landed: the next answer for the seat carries no flag.
+        adopt(quiet);
+        renderRoomScreen();
+        check(
+          'seats.stateBehindNoticeClears',
+          Boolean(notice) && notice.hidden === true && coop.stateBehind === false && coop.seat === 0,
+          notice ? `hidden=${notice.hidden} flag=${coop.stateBehind} seat=${coop.seat}` : 'no notice',
+        );
+      } finally {
+        await refreshRoom().catch(() => null);
+        startUpdates(() => renderRoomScreen());
+      }
+    }
 
     // 5. Leaving a dealt table marks the seat left and hands it to a bot.
     await leaveTable();
@@ -5506,10 +8171,239 @@ async function runSeatsSmoke() {
       const back = $('#btn-return-seat');
       if (back) {
         back.click();
-        await waitFor(() => coop.seat === 0, 4000);
+        // Wait for the tap's read to settle, not for the module state it sets first:
+        // returnToOwnSeat() puts the saved chair back into coop before it reads, so
+        // `coop.seat === 0` was true synchronously and this block could move on with the
+        // GET still in flight. That late answer then ran its success path against
+        // whatever room came next — it removed the NEXT block's return record and drew
+        // this block's screen over that one. The read spends the record when it lands,
+        // and a refused one re-enables the button and writes the hint (T1.2d), so those
+        // two are the settle.
+        await waitFor(
+          () => !localStorage.getItem(`regicide.room.${tableCode}.return.${tab}`)
+            || Boolean($('#seat-lost-hint') && !$('#seat-lost-hint').hidden),
+          4000,
+        );
         stopUpdates();
       }
       check('seats.returnAfterLoss', coop.seat === 0 && Boolean(coop.token), `${coop.seat}/${Boolean(coop.token)}`);
+
+      await rawApi('DELETE', `/api/rooms/${tableCode}`, undefined, { 'X-Regicide-Seat': `0:${tableToken}` }).catch(() => null);
+    }
+
+    // 8b. T1.2c P2-3: "Return to your own seat" can be the only action on the
+    //     lost-seat screen, and it used to disable itself and write a hint when the
+    //     server disowned the chair in its return record — while the screen, drawn for
+    //     a covered chair, offers no free chair at all. The only way out was the menu.
+    //     A fresh room, because this branch is about the screen and nothing else.
+    //
+    //     The premise is the transport table (ADR-018 item 5): a seat is cleared by a
+    //     server-authored verdict, here a 401 whose body names the credential. So the
+    //     smoke proves both halves — a bare 401 is weather and keeps the record, the
+    //     seat_required body spends it and the screen offers a free chair (T1.2d).
+    {
+      const table = await hostRoom('simple');
+      const tableCode = table.code;
+      const tableToken = coop.token;
+      const tab = sessionStorage.getItem('regicide.tab') || 'smoke';
+      const returnKey = `regicide.room.${tableCode}.return.${tab}`;
+      // The record this block writes, and the credential its read will carry: returnToOwnSeat()
+      // puts the record's chair into coop before it reads, so the read is the only request
+      // in this window that authenticates as this chair.
+      const returnRecord = { seat: 0, token: tableToken };
+      const returnCredential = `${returnRecord.seat}:${returnRecord.token}`;
+      stopUpdates();
+      localStorage.setItem(returnKey, JSON.stringify(returnRecord));
+      loseRoomSeat('simulated takeover of the covered chair');
+      const deadReturn = $('#btn-return-seat');
+      check(
+        'seats.deadReturnRecordStartsOnTheAction',
+        Boolean(deadReturn),
+        $('#lobby-body') ? $('#lobby-body').innerText.replace(/\s+/g, ' ').slice(0, 140) : 'no lobby body',
+      );
+      // The return read is refresh() on the seat path (coop.js roomPath): GET
+      // /api/rooms/<code>, no query, carrying the record's credential. That is the same
+      // URL, method and shape a poll or a stream repair uses, so the URL alone does not
+      // name it — but the credential does: loseRoomSeat() has already taken this tab's
+      // seat away, so nothing else in the window authenticates as this chair. Refusing
+      // every room GET instead made the check count a request it never meant to test.
+      const returnRead = `GET /api/rooms/${tableCode} ${returnCredential}`;
+      let refusedTheReturnRead = 0;
+      const passthrough = window.fetch;
+      const refuseReturnRead = (status, body) => (input, init) => {
+        const url = String(input);
+        const method = String((init && init.method) || 'GET').toUpperCase();
+        const seat = ((init && init.headers) || {})['X-Regicide-Seat'] || '';
+        if (method === 'GET' && url === `/api/rooms/${tableCode}` && seat === returnCredential) {
+          refusedTheReturnRead += 1;
+          return Promise.resolve(new Response(JSON.stringify(body), {
+            status,
+            headers: { 'content-type': 'application/json' },
+          }));
+        }
+        return passthrough(input, init);
+      };
+
+      // A credential-less 401 is weather: the button comes back and the record survives.
+      window.fetch = refuseReturnRead(401, null);
+      try {
+        if (deadReturn) deadReturn.click();
+        await waitFor(() => deadReturn && !deadReturn.disabled, 4000);
+      } finally {
+        window.fetch = passthrough;
+      }
+      check(
+        'seats.transient401KeepsTheReturnRecord',
+        refusedTheReturnRead === 1
+          && Boolean($('#btn-return-seat'))
+          && JSON.parse(localStorage.getItem(returnKey) || 'null')?.token === tableToken,
+        `refused="${returnRead}" x${refusedTheReturnRead} return=${Boolean($('#btn-return-seat'))} record=${localStorage.getItem(returnKey)}`,
+      );
+
+      // The server's own verdict spends it: the tab has no chair to go back to.
+      refusedTheReturnRead = 0;
+      window.fetch = refuseReturnRead(401, { error: 'seat_required' });
+      try {
+        if (deadReturn) deadReturn.click();
+        await waitFor(() => !$('#btn-return-seat'), 4000);
+      } finally {
+        window.fetch = passthrough;
+      }
+      const body = $('#lobby-body');
+      const text = body ? body.innerText.replace(/\s+/g, ' ').trim() : '';
+      check(
+        'seats.deadReturnRecordOffersAFreeChair',
+        refusedTheReturnRead === 1
+          && !$('#btn-return-seat')
+          && Boolean($('#btn-take-chair'))
+          && /gone too/.test(text),
+        `refused="${returnRead}" x${refusedTheReturnRead} return=${Boolean($('#btn-return-seat'))} takeChair=${Boolean($('#btn-take-chair'))} body="${text.slice(0, 140)}"`,
+      );
+      localStorage.removeItem(returnKey);
+      await rawApi('DELETE', `/api/rooms/${tableCode}`, undefined, { 'X-Regicide-Seat': `0:${tableToken}` }).catch(() => null);
+    }
+
+    // 9. T1.2b: app.js obeys the transport table too. A bare 401 — a proxy or a server
+    //    this build does not know, with no body naming the credential — used to call
+    //    loseRoomSeat() on both the action POST and the rejoin read, and a 410 was read
+    //    as a room verdict that forgot the seat. `node --test` cannot import app.js, so
+    //    this stage is the only execution of those two branches.
+    {
+      const table = await hostRoom('simple');
+      const tableCode = table.code;
+      const tableToken = coop.token;
+      const tab = sessionStorage.getItem('regicide.tab') || 'smoke';
+      const storedKey = `regicide.room.${tableCode}.${tab}`;
+      await addBot();
+      await startGame();
+      const realFetch = window.fetch;
+      const refuse = (status) => () => Promise.resolve(new Response('', {
+        status,
+        headers: { 'content-type': 'application/json' },
+      }));
+
+      // (a) The action POST: a 401 with no body is weather, so the chair stays — and
+      //     the board gets a route forward, not only a toast (T1.2c P2-2).
+      const beforeAction = { seat: coop.seat, token: coop.token };
+      let blocked = 0;
+      window.fetch = (input, init) => {
+        const url = String(input);
+        const method = String((init && init.method) || 'GET').toUpperCase();
+        if (method === 'POST' && url.includes(`/api/rooms/${tableCode}/actions`)) {
+          blocked += 1;
+          return refuse(401)();
+        }
+        return realFetch(input, init);
+      };
+      try {
+        await actRoom({ type: 'yield' });
+      } finally {
+        window.fetch = realFetch;
+      }
+      check(
+        'seats.bare401ActionKeepsTheSeat',
+        blocked === 1
+          && coop.status === 'offline' && coop.seat === beforeAction.seat
+          && coop.token === beforeAction.token,
+        `blocked=${blocked} status=${coop.status} seat=${beforeAction.seat}->${coop.seat}`
+          + ` token=${String(beforeAction.token).slice(0, 8)}->${String(coop.token).slice(0, 8)}`,
+      );
+      // The catch used to toast 'That did not work.' and stop there, which left a board
+      // that failed identically on every tap with no way forward. The chip is that way:
+      // it says the table stopped answering and its button restarts the updates.
+      const actionChip = $('#conn-chip');
+      check(
+        'seats.bare401ActionOffersTheRetry',
+        Boolean(actionChip) && actionChip.hidden === false
+          && /stopped answering/.test(actionChip.textContent)
+          && Boolean(actionChip.querySelector('button')),
+        actionChip
+          ? `hidden=${actionChip.hidden} text="${actionChip.textContent}" button=${Boolean(actionChip.querySelector('button'))}`
+          : 'no chip',
+      );
+
+      // (b) The rejoin read: same rule, one table. The stored record is the credential
+      //     a reload would use, so it is what must survive.
+      localStorage.setItem(storedKey, JSON.stringify({ seat: 0, token: tableToken }));
+      coop.code = tableCode;
+      coop.seat = 0;
+      coop.token = tableToken;
+      coop.status = '';
+      blocked = 0;
+      window.fetch = (input, init) => {
+        const url = String(input);
+        const method = String((init && init.method) || 'GET').toUpperCase();
+        if (method === 'GET' && url.endsWith(`/api/rooms/${tableCode}`)) {
+          blocked += 1;
+          return refuse(401)();
+        }
+        return realFetch(input, init);
+      };
+      try {
+        await enterRoom(tableCode, new URLSearchParams({ room: tableCode }));
+      } finally {
+        window.fetch = realFetch;
+      }
+      check(
+        'seats.bare401RejoinKeepsTheStoredSeat',
+        blocked === 1
+          && coop.status !== 'seat_lost'
+          && $('#setup').hidden === false
+          && JSON.parse(localStorage.getItem(storedKey) || 'null')?.token === tableToken,
+        `blocked=${blocked} status=${coop.status} setup-hidden=${$('#setup').hidden} stored=${localStorage.getItem(storedKey)}`,
+      );
+
+      // (c) A proxy 410 is not the room's verdict: no route in this server emits one,
+      //     so it must keep the credential and say only that the room did not open.
+      localStorage.setItem(storedKey, JSON.stringify({ seat: 0, token: tableToken }));
+      coop.code = tableCode;
+      coop.seat = 0;
+      coop.token = tableToken;
+      coop.status = '';
+      blocked = 0;
+      window.fetch = (input, init) => {
+        const url = String(input);
+        const method = String((init && init.method) || 'GET').toUpperCase();
+        if (method === 'GET' && url.endsWith(`/api/rooms/${tableCode}`)) {
+          blocked += 1;
+          return refuse(410)();
+        }
+        return realFetch(input, init);
+      };
+      try {
+        await enterRoom(tableCode, new URLSearchParams({ room: tableCode }));
+      } finally {
+        window.fetch = realFetch;
+      }
+      check(
+        'seats.proxy410KeepsTheStoredSeat',
+        blocked === 1
+          && $('#setup').hidden === false
+          && /Could not open that room/.test($('#coop-hint').textContent)
+          && JSON.parse(localStorage.getItem(storedKey) || 'null')?.token === tableToken,
+        `blocked=${blocked} setup-hidden=${$('#setup').hidden} hint="${$('#coop-hint').textContent}" stored=${localStorage.getItem(storedKey)}`,
+      );
+      localStorage.removeItem(storedKey);
       await rawApi('DELETE', `/api/rooms/${tableCode}`, undefined, { 'X-Regicide-Seat': `0:${tableToken}` }).catch(() => null);
     }
   } catch (err) {
@@ -5518,6 +8412,47 @@ async function runSeatsSmoke() {
   if (code && hostToken) {
     await rawApi('DELETE', `/api/rooms/${code}`, undefined, { 'X-Regicide-Seat': `0:${hostToken}` }).catch(() => null);
   }
+
+  // T1.2a: a chip belongs to the board that showed it. clearRoom() reset
+  // coop.status without re-rendering it, so "Reconnecting to the table…" sat over
+  // the menu, and the lobby's early return in renderRoomScreen() kept it there.
+  coop.status = 'reconnecting';
+  renderConnChip();
+  const transitionChip = $('#conn-chip');
+  check(
+    'seats.chipVisibleBeforeScreenChange',
+    Boolean(transitionChip) && transitionChip.hidden === false,
+    transitionChip && transitionChip.hidden,
+  );
+  clearRoom();
+  showSetup();
+  check(
+    'seats.chipHiddenOnMenu',
+    Boolean(transitionChip) && transitionChip.hidden === true,
+    transitionChip && transitionChip.hidden,
+  );
+  // T1.2b: a lobby is not a silent state. The stream still runs while the room waits,
+  // and the chip's "Try again" is the only restart route, so a spent retry ladder in
+  // a waiting room must still be visible. This assertion used to pin the opposite.
+  coop.status = 'reconnecting';
+  showLobby();
+  check(
+    'seats.chipVisibleOnLobbyWhileReconnecting',
+    Boolean(transitionChip) && transitionChip.hidden === false && /Reconnecting/.test(transitionChip.textContent),
+    transitionChip && `hidden=${transitionChip.hidden} text="${transitionChip.textContent}"`,
+  );
+  coop.status = 'offline';
+  showLobby();
+  check(
+    'seats.chipVisibleOnLobbyWhenOffline',
+    Boolean(transitionChip) && transitionChip.hidden === false
+      && /stopped answering/.test(transitionChip.textContent)
+      && Boolean(transitionChip.querySelector('button')),
+    transitionChip && `hidden=${transitionChip.hidden} text="${transitionChip.textContent}" button=${Boolean(transitionChip.querySelector('button'))}`,
+  );
+  coop.status = '';
+  hideConnChip();
+
   const newErrors = consoleErrors.slice(startErrors.length);
   check('console.noErrors', newErrors.length === 0, newErrors.slice(0, 3).join(' | '));
   return finishSmoke(checks);
@@ -5527,6 +8462,15 @@ async function runSeatsSmoke() {
 
 async function boot() {
   loadPrefs();
+  // The catalogues are fetched before the first paint for the same reason as the theme
+  // registry below: the first screen must already read in the player's language, and
+  // applyPrefs() can only switch to a catalogue that is loaded. A failed fetch is not
+  // fatal - t() then answers with the key, a visible gap rather than a blank page.
+  try {
+    await loadCatalogues();
+  } catch {
+    /* no catalogue: the copy reads as keys, and the console names the failed URL */
+  }
   // The theme registry decides which card sets and backs exist; load it before the
   // first paint so the setup screen and the board agree on the art.
   try {
@@ -5574,6 +8518,8 @@ async function boot() {
   } catch {
     /* silence is an acceptable failure mode */
   }
+  // init() boots on the manifest's defaultSet (A2.4) and the build ships exactly one set
+  // (D-111), so there is no saved set to validate once the manifest lands.
 
   const params = new URLSearchParams(location.search);
   // The transport is a URL decision, so it is read before any screen branch returns

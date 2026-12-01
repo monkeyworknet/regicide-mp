@@ -23,8 +23,10 @@ import (
 // Format and Version identify the file itself; Engine records the rules contract
 // (engine.Version), because a rules change makes old files unplayable.
 const (
-	Format  = "regicide.replay"
-	Version = 1
+	Format = "regicide.replay"
+	// Version 2 adds the authored opening. A reader still accepts 1: those files rebuild from the seed
+	// alone, which is exactly what a version-1 file contains.
+	Version = 2
 )
 
 // Header describes the game that follows: everything needed to rebuild the initial
@@ -40,7 +42,10 @@ type Header struct {
 	Theme      string `json:"theme"`
 	// Jokers is the pair of Jester faces the table showed, in tray order. Older
 	// replays predate the field; a reader falls back to the theme's own pair.
-	Jokers     []string           `json:"jokers,omitempty"`
+	Jokers []string `json:"jokers,omitempty"`
+	// Opening is the authored board a lesson deals instead of the seeded one. Absent in version-1 files
+	// and in every ordinary game; when present, Build applies it (F8).
+	Opening    *engine.Opening    `json:"opening,omitempty"`
 	Rules      engine.RuleOptions `json:"rules"`
 	NumPlayers int                `json:"numPlayers"`
 	Players    []Player           `json:"players"`

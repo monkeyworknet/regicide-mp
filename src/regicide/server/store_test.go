@@ -13,12 +13,40 @@ import (
 	"regicide/engine"
 )
 
+// cleanupBounded runs a teardown step off the test goroutine and gives up after a couple of seconds. A
+// teardown that takes a lock a wedged handler is holding would otherwise turn a test failure into a suite
+// hang, with the actual failure never printed.
+func cleanupBounded(t *testing.T, what string, fn func()) {
+	t.Helper()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		fn()
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Logf("cleanup %q skipped: it is blocked, which means a handler is wedged", what)
+	}
+}
+
 func newTestServer(t *testing.T) *Server {
 	t.Helper()
-	srv, err := New(Options{DataDir: t.TempDir()})
+	return newTestServerWithOptions(t, Options{DataDir: t.TempDir()})
+}
+
+// newTestServerWithOptions builds the server through New with the caller's options;
+// tests that capture Options.Logger use it to exercise production wiring.
+func newTestServerWithOptions(t *testing.T, opts Options) *Server {
+	t.Helper()
+	srv, err := New(opts)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
+	// A bot loop is a goroutine that keeps writing to the replay log. Left running, it races the removal
+	// of the temp directory and the suite fails at cleanup with "directory not empty".
+	t.Cleanup(func() { cleanupBounded(t, "flush writes", srv.FlushWrites) })
+	t.Cleanup(func() { cleanupBounded(t, "stop bots", srv.store.StopBots) })
 	return srv
 }
 
@@ -370,10 +398,7 @@ func TestVersionMismatchInvalidatesSession(t *testing.T) {
 		t.Fatalf("create: %v", err)
 	}
 	sess.Game.Version = engine.Version + 1
-	if err := srv.store.persist(sess); err != nil {
-		t.Fatalf("persist: %v", err)
-	}
-	srv.store.Delete(sess.ID) // drop the cached copy but keep the file
+	srv.store.Delete(sess.ID) // drop the cached copy and its file
 	if err := writeFileAtomic(dir+"/sessions/"+sess.ID+".json", mustJSON(t, sess)); err != nil {
 		t.Fatalf("write: %v", err)
 	}
@@ -452,7 +477,7 @@ func TestDecodeBodyRejectsTrailingJSON(t *testing.T) {
 func TestSecurityHeaders(t *testing.T) {
 	srv := newTestServer(t)
 	ts := httptest.NewServer(srv.Handler())
-	defer ts.Close()
+	t.Cleanup(func() { cleanupBounded(t, "close server", ts.Close) })
 	for _, path := range []string{"/", "/api/health"} {
 		res, err := http.Get(ts.URL + path)
 		if err != nil {

@@ -307,7 +307,7 @@ func applyYield(g *Game) error {
 			return illegal("yield is illegal when the enemy deals no damage")
 		}
 		if len(g.Players) == 1 {
-			return illegal("yielding is disabled in this game")
+			return illegal("solo yield removed: yielding is not legal in single-player games (see D-94)")
 		}
 		return illegal("every other player has not yielded since their last turn")
 	}

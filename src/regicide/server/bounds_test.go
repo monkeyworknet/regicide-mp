@@ -59,13 +59,13 @@ func TestRateLimiterEvictsIdleBuckets(t *testing.T) {
 
 	// Half an hour later every bucket is idle: a single request sweeps them.
 	l.now = func() time.Time { return base.Add(30 * time.Minute) }
-	l.allow("198.51.100.50")
+	l.allow("192.168.2.50")
 	if got := l.bucketCount(); got != 1 {
 		t.Fatalf("buckets after sweep = %d, want 1", got)
 	}
 
 	// Fresh buckets keep their budget: the sweep must not refill or reset anyone.
-	if !l.allow("198.51.100.50") {
+	if !l.allow("192.168.2.50") {
 		t.Fatal("a fresh bucket should have budget")
 	}
 }

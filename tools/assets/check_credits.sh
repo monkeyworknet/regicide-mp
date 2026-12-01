@@ -7,7 +7,7 @@ credits=docs/CREDITS.md
 missing=0
 while IFS= read -r f; do
   case "$f" in
-    src/regicide/server/web/fonts/*|src/regicide/server/web/sfx/*|src/regicide/server/web/img/*|src/regicide/server/web/data/audio.json)
+    src/regicide/server/web/fonts/*|src/regicide/server/web/sfx/*|src/regicide/server/web/sounds/*|src/regicide/server/web/img/*|src/regicide/server/web/data/audio.json|assets/sounds-archive/*)
       base=$(basename "$f")
       if ! grep -qF "$base" "$credits"; then
         echo "not in CREDITS.md: $f"

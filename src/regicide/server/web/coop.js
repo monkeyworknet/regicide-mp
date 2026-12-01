@@ -5,6 +5,8 @@
 //
 import { artUrl, jesterArt } from './themes.js';
 import { SEAT_COLOURS } from './format.js';
+import { classifyTransport, SEAT_LOST, ROOM_GONE, TRANSIENT } from './transport.js';
+import { t } from './i18n.js';
 
 // Docs: docs/MP-PLAN.md (§4 presence, §5 board, §6 discovery), D-38 names,
 // D-43 spectators, D-44 hand size, D-45 view-as-a-player.
@@ -69,6 +71,9 @@ export const coop = {
   lobby: true,
   error: '',
   status: '',
+  // stateBehind is the server's word that the table's saved state is behind; the
+  // next action's snapshot catches it up and the answer that follows drops it (T2.4).
+  stateBehind: false,
   seq: 0,           // the last sequence number the server handed this client
   poll: 0,          // the live poller, or 0 when idle
   live: null,       // the stream, when one is open
@@ -99,34 +104,36 @@ export function seatHeader() {
 // codes used to reach the UI through err.message: "not_host" as a toast is not an
 // explanation. Unknown codes fall back to a sentence, never to the code.
 const ROOM_ERROR_TEXT = {
-  not_host: 'Only the host can do that.',
-  not_ready: 'Not everyone is ready yet.',
-  room_full: 'That table is full.',
-  game_started: 'That game has already started.',
-  seat_required: 'Take a seat first.',
-  not_your_turn: 'It is not your turn.',
-  stale_sequence: 'The table moved on — syncing.',
-  seat_not_away: 'That player is still here.',
-  seat_present: 'That player is still at the table.',
-  bad_rejoin_key: 'That reconnect link is invalid or has expired.',
-  game_cancelled: 'The host closed the table.',
-  watching_disabled: 'Watching is turned off for this table.',
-  watchers_full: 'This table already has enough spectators.',
-  room_not_found: 'That room could not be found.',
-  no_room: 'That room could not be found.',
-  bad_theme: 'Choose a card set the room supports.',
-  coop_theme: 'Co-op plays with the Official, Simple, Standard or Pokémon deck.',
-  slow_down: 'That was quick — try again in a moment.',
-  expected_seq_required: 'Something went out of sync — try again.',
-  log_busy: 'The game log is still being written — try again in a moment.',
-  watch_required: 'That spectator link is not valid.',
-  'no replay recorded': 'No replay is available for this game.',
+  not_host: t('error.not_host'),
+  not_ready: t('error.not_ready'),
+  room_full: t('error.room_full'),
+  game_started: t('error.game_started'),
+  seat_required: t('error.seat_required'),
+  not_your_turn: t('error.not_your_turn'),
+  stale_sequence: t('error.stale_sequence'),
+  seat_not_away: t('error.seat_not_away'),
+  seat_present: t('error.seat_present'),
+  bad_rejoin_key: t('error.bad_rejoin_key'),
+  game_cancelled: t('error.game_cancelled'),
+  watching_disabled: t('error.watching_disabled'),
+  watchers_full: t('error.watchers_full'),
+  room_not_found: t('error.room_not_found'),
+  no_room: t('error.no_room'),
+  bad_theme: t('error.bad_theme'),
+  coop_theme: t('error.coop_theme'),
+  slow_down: t('error.slow_down'),
+  expected_seq_required: t('error.expected_seq_required'),
+  log_busy: t('error.log_busy'),
+  log_lost: t('error.log_lost'),
+  log_unavailable: t('error.log_unavailable'),
+  watch_required: t('error.watch_required'),
+  'no replay recorded': t('error.no_replay_recorded'),
 };
 
 export function roomErrorText(code) {
-  if (!code) return 'That did not work.';
+  if (!code) return t('error.that_did_not_work');
   const key = String(code).trim().toLowerCase();
-  return ROOM_ERROR_TEXT[key] || 'That did not work.';
+  return ROOM_ERROR_TEXT[key] || t('error.that_did_not_work');
 }
 
 async function call(method, path, body) {
@@ -211,6 +218,34 @@ export function forgetLostSeat(code) {
   }
 }
 
+// applyOutcome is the consumer half of the transport table (ADR-018 item 5, T1.2).
+// It says exactly which outcome clears which thing and nothing else does:
+//   SEAT_LOST  clears the credential the server just rejected and shows the lost-seat
+//              screen; the return record is another chair this tab still owns, so it
+//              survives (forgetLostSeat, not forgetSeat: a covering tab that lost the
+//              covered chair must still be offered "Return to your own seat");
+//   ROOM_GONE  marks the room ended, so the caller clears the room back to the menu;
+//   TRANSIENT  keeps the token, the seat and the board, and only says reconnecting.
+// A dropped connection, a watchdog frame or a 429 never reaches the first two.
+export function applyOutcome(outcome) {
+  if (outcome === SEAT_LOST) {
+    if (coop.watchId) {
+      coop.status = 'watch_ended';
+      return;
+    }
+    forgetLostSeat(coop.code);
+    coop.token = '';
+    coop.seat = -1;
+    coop.status = 'seat_lost';
+    return;
+  }
+  if (outcome === ROOM_GONE) {
+    coop.status = 'room_ended';
+    return;
+  }
+  coop.status = 'reconnecting';
+}
+
 // ---- covering another seat ------------------------------------------------
 //
 // A host may take an away or bot seat to keep a table moving. Their own seat is still
@@ -254,13 +289,35 @@ export function coveringSeat() {
   return Boolean(saved && saved.seat !== coop.seat);
 }
 
+// STATE_BEHIND_NOTICE is what a seat is told when the table's saved state is behind.
+// The copy is the whole promise, so it is named and claims only what holds in every case:
+// the file is behind and a later snapshot closes the gap. Not "your next action" — while
+// the queue is still full that confirmed write is refused, and the toast under this line
+// then says the move could not be saved — and it is not always this seat's action that
+// lands the catch-up. No claim about loss either: the board is in memory, and a restart
+// loses whatever the file never took.
+export const STATE_BEHIND_NOTICE = t('coop.state_behind_notice');
+
+// stateBehindNotice decides the line, and it is pure so the browser and the node tests
+// agree: a flagged seat sees it, a tab without a seat (a spectator) never does, and an
+// unflagged table has nothing to say; a solo model carries no seat and is still told.
+export function stateBehindNotice(model) {
+  if (!model || !model.stateBehind) return '';
+  // A spectator (seat -1) or an explicit spectator flag holds no seat, so the saved copy is
+  // not theirs to repair. A solo game has no seat at all: the player IS the table, so they
+  // are told, which is the difference #1 fixes.
+  if (model.seat === -1 || model.spectator) return '';
+  return STATE_BEHIND_NOTICE;
+}
+
 // returnToOwnSeat goes back to the chair this tab left, with the token it kept. The
 // server never minted a new one, so nothing has to be re-authenticated.
 //
 // A failed read must not leave the tab holding the dead token: the covered chair is
 // still usable, so the previous identity is put back and the caller can say so. If the
-// server says the old token is gone (401), the saved chair is dropped — a menu entry
-// that can never work is worse than no entry.
+// server authors a seat verdict (the transport table's SEAT_LOST), the saved chair is
+// dropped — a menu entry that can never work is worse than no entry. Any other failure,
+// including a bare 401 from a proxy, keeps it: that chair is still the server's.
 export async function returnToOwnSeat() {
   const saved = returnSeat();
   if (!saved) return refresh();
@@ -279,7 +336,13 @@ export async function returnToOwnSeat() {
   } catch (err) {
     coop.seat = covered.seat;
     coop.token = covered.token;
-    if (err && err.status === 401) {
+    // A seat is cleared by a server-authored signal only (ADR-018 item 5), and that
+    // rule holds on this path too: a bare 401 from a proxy, or any status whose body
+    // does not name the credential, is weather. Reading err.status alone spent the one
+    // route back to the chair this tab still owns on a transient error, and with T2.1a's
+    // fall-through the tab then landed on "take a free chair" in a dealt game (T1.2d).
+    const outcome = classifyTransport({ status: err && err.status, error: err && err.body && err.body.error });
+    if (outcome === SEAT_LOST) {
       try {
         localStorage.removeItem(returnKey(coop.code));
       } catch {
@@ -310,8 +373,20 @@ function eventsAfter(prev, next) {
 // server is the only thing that knows whether this tab is still looking through a
 // seat, so anything it does not assert is cleared rather than remembered. A stale
 // watchingAs used to survive a switch-off and keep requesting a hand (F-12).
-export function adopt(data) {
+export function adopt(data, opts = {}) {
   if (!data) return;
+  // A room answer may only move this tab to another table when the caller says so
+  // (`switchRoom`): creating, joining, watching or reclaiming a seat. Everything else —
+  // a poll, a stream frame, an action answer — belongs to the tab's current room, so an
+  // answer that names a different room is one that was in flight when the tab left, and
+  // it is dropped whole. Adopting its code was enough to send the next action to a room
+  // where this tab holds no seat, which the server refuses with "Take a seat first"
+  // (C1.3: one run in fifty of the seat-lifecycle smoke).
+  // The empty tab is deliberately allowed: the first answer is what tells a tab which
+  // table it is at (host/join/watch set it up before their call, but adopt() is the
+  // module's only door and the tests enter through it). The dangerous case is moving
+  // between two rooms, which is what a frame left over from the last table does.
+  if (data.code && coop.code && data.code !== coop.code && !opts.switchRoom) return;
   let moved = false;
   // Within one room, sequence always wins: a frame or a poll answer older than what
   // this tab is showing is discarded, or a slow in-flight GET could put the board back
@@ -358,6 +433,9 @@ export function adopt(data) {
   }
   if (data.state) coop.state = data.state;
   if (typeof data.lobby === 'boolean') coop.lobby = data.lobby;
+  // The server asserts this on every answer for a seat and never for a spectator, so
+  // an answer without it is the catch-up write landing: the notice goes (T2.4).
+  coop.stateBehind = Boolean(data.stateBehind);
   if (typeof data.seq === 'number') coop.seq = data.seq;
   // A lobby settings answer settles whatever the next click was patching on top of.
   rulesPending = null;
@@ -370,21 +448,21 @@ export function adopt(data) {
 
 export async function host(theme, jokers = [], jokersCustom = false) {
   const data = await call('POST', '/api/rooms', { theme: theme || 'official', jokers, jokersCustom });
-  adopt(data);
+  adopt(data, { switchRoom: true });
   storeSeat();
   return data;
 }
 
 export async function join(code) {
   const data = await call('POST', `/api/rooms/${encodeURIComponent(code)}/join`);
-  adopt(data);
+  adopt(data, { switchRoom: true });
   storeSeat();
   return data;
 }
 
 export async function watch(code) {
   const data = await call('POST', `/api/rooms/${encodeURIComponent(code)}/watch`);
-  adopt(data);
+  adopt(data, { switchRoom: true });
   coop.seat = -1;
   // Watching is not a seat and must never carry one: a leftover token would make
   // every later call authenticate as a player who is not watching.
@@ -397,7 +475,7 @@ export async function watch(code) {
 
 export async function reclaim(code, seat, key) {
   const data = await call('POST', `/api/rooms/${encodeURIComponent(code)}/seats/${seat}/reclaim`, { key });
-  adopt(data);
+  adopt(data, { switchRoom: true });
   coop.watchId = '';
   storeSeat();
   return data;
@@ -480,6 +558,7 @@ export async function setBotFill(on) {
 }
 
 // addBot seats a bot in the next empty lobby chair. One human plus one bot is a table.
+// No body: 1.0.0 has one bot and nothing to choose (docs/PLAN-1.0.0.md).
 export async function addBot() {
   return adoptAndReturn(await call('POST', `/api/rooms/${coop.code}/addbot`));
 }
@@ -585,9 +664,10 @@ export function backoffMs(failures) {
   return Math.min(15000, 1000 * Math.pow(2, Math.max(0, failures - 1)));
 }
 
-// createPoller runs `tick` until it is stopped. Terminal statuses (a dead seat, a
-// dead room) stop it; three consecutive soft failures stop it as offline, because a
-// screen that retries forever is a screen that never tells the player.
+// createPoller runs `tick` until it is stopped. A server-authored verdict on the seat
+// or the room stops it; every other failure is transport weather, so it backs off and
+// is retried, and three consecutive failures stop it as "reconnecting is over" rather
+// than as a lost seat (ADR-018 item 5).
 export function createPoller({ tick, onEvent, interval = POLL_INTERVAL, timers = null, maxFailures = 3 }) {
   const clock = timers || { setTimeout: (fn, ms) => setTimeout(fn, ms), clearTimeout: (id) => clearTimeout(id) };
   let timer = 0;
@@ -595,7 +675,9 @@ export function createPoller({ tick, onEvent, interval = POLL_INTERVAL, timers =
   let running = false;
   let stopped = true;
 
-  const terminal = (status) => status === 401 || status === 404 || status === 410;
+  // verdictFor grades one failed tick with the same table the stream uses. A bare
+  // status is not enough: 401 is the seat only when its body names the credential.
+  const verdictFor = (err) => classifyTransport({ status: err && err.status, error: err && err.body && err.body.error });
 
   function schedule(ms) {
     if (stopped) return;
@@ -614,10 +696,10 @@ export function createPoller({ tick, onEvent, interval = POLL_INTERVAL, timers =
         if (onEvent) onEvent('recovered');
       }
     } catch (err) {
-      const status = err && err.status;
-      if (terminal(status)) {
+      const outcome = verdictFor(err);
+      if (outcome !== TRANSIENT) {
         stopped = true;
-        if (onEvent) onEvent('stop', err);
+        if (onEvent) onEvent('stop', err, outcome);
         running = false;
         return;
       }
@@ -665,14 +747,22 @@ export function createPoller({ tick, onEvent, interval = POLL_INTERVAL, timers =
 // above the chair that left, and a browser that kept its old number would send the
 // wrong label on every later request (the token still authenticates, but the tab
 // would print the wrong seat until the next GET).
-function adoptFrame(frame) {
+// Exported so a test can feed it a frame directly: the guard that drops another
+// table's answer only works if this function forwards the frame's room code, and
+// dropping it is exactly the kind of plumbing that no other test would notice.
+export function adoptFrame(frame) {
   if (!frame) return;
   adopt({
+    // The code is what lets adopt() refuse a frame from the table this tab has left.
+    // Without it the frame carries no room at all and would be applied to whatever the
+    // tab is showing now (C1.3, found by the recheck: the server sent it, this dropped it).
+    code: frame.code,
     seq: frame.seq,
     seat: frame.seat,
     room: frame.room,
     lobby: frame.lobby,
     state: frame.state,
+    stateBehind: frame.stateBehind,
     spectator: Boolean(coop.watchId),
     watchingAs: frame.state ? Number.isInteger(frame.state.viewerSeat) && coop.watchId ? frame.state.viewerSeat : -1 : undefined,
   });
@@ -680,18 +770,27 @@ function adoptFrame(frame) {
 
 // startStreaming opens the presence stream (T1.4). The poll path stays available
 // behind ?transport=poll for one release (T1.5).
-export async function startStreaming(onChange, onPresence) {
+//
+// liveOptions is the stream's own ladder and watchdog, passed straight through to
+// createLive. Production never sets it; the tests do, so a transient case does not
+// have to spend the real backoff to prove what the caller sees.
+export async function startStreaming(onChange, onPresence, liveOptions = {}) {
   stopPolling();
   stopStreaming();
   const createLive = await loadLive();
   const live = createLive({
+    ...liveOptions,
     url: `/api/rooms/${encodeURIComponent(coop.code)}/stream`,
     headers: seatHeader,
     onState: (frame) => {
       coop.frames.state = (coop.frames.state || 0) + 1;
       coop.lastFrameAt = performance.now();
       const before = coop.state && coop.state.turnNo;
+      // A frame is the proof the transport is back: the reconnecting chip clears
+      // itself here, not only when a fresh connection reports 'live'.
+      const recovering = coop.status === 'offline' || coop.status === 'reconnecting';
       adoptFrame(frame);
+      if (recovering) coop.status = '';
       if (onChange) onChange(before);
     },
     onPresence: (frame) => {
@@ -699,30 +798,29 @@ export async function startStreaming(onChange, onPresence) {
       coop.presence = frame;
       if (onPresence) onPresence(frame);
     },
-    onStatus: (status) => {
+    onStatus: (status, info) => {
       if (status === 'live') {
-        // A reconnect that works must take the "stopped answering" chip away: it only
+        // A reconnect that works must take the "reconnecting" chip away: it only
         // ever cleared on a manual retry, so a table that came back still looked dead.
-        if (coop.status === 'offline') {
+        if (coop.status === 'offline' || coop.status === 'reconnecting') {
           coop.status = '';
           if (onChange) onChange();
         }
         return;
       }
-      if (status === 'offline' && coop.status !== 'offline') {
-        // The stream is down but the seat is still ours: say so, keep the board.
-        coop.status = 'offline';
-        if (onChange) onChange();
+      if (status === 'reconnecting' || status === 'offline') {
+        // The transport is down but the seat is still ours: say so, keep the board.
+        // 'offline' is the retry cap, not a lost seat — the token stays put.
+        if (coop.status !== status) {
+          coop.status = status;
+          if (onChange) onChange();
+        }
         return;
       }
       if (status === 'ended') {
-        if (coop.watchId) coop.status = 'watch_ended';
-        else {
-          forgetSeat(coop.code);
-          coop.token = '';
-          coop.seat = -1;
-          coop.status = 'seat_lost';
-        }
+        // live.js graded this terminal with the transport table (T1.2). The fallback
+        // when the info is missing is the non-destructive outcome on purpose.
+        applyOutcome((info && info.outcome) || TRANSIENT);
         if (onChange) onChange();
       }
     },
@@ -755,35 +853,30 @@ export function startPolling(onChange, ms = POLL_INTERVAL) {
       await refresh();
       if (onChange) onChange(before);
     },
-    onEvent: (kind, err) => {
+    onEvent: (kind, err, detail) => {
       if (kind === 'backoff') {
-        coop.status = 'offline';
+        // A transport failure: the seat is still ours, so say reconnecting and keep
+        // the board (T1.2).
+        coop.status = 'reconnecting';
         if (onChange) onChange();
         return;
       }
       if (kind === 'recovered') {
-        if (coop.status === 'offline') coop.status = '';
+        if (coop.status === 'offline' || coop.status === 'reconnecting') coop.status = '';
         return;
       }
       if (kind === 'offline') {
+        // The retry cap is spent. The credential is kept: Try again starts over.
         coop.status = 'offline';
         if (onChange) onChange();
         return;
       }
-      // A dead seat or a dead room: say so, and forget the identity that died.
-      if (err && err.status === 401) {
-        if (coop.watchId) {
-          coop.status = 'watch_ended';
-        } else {
-          forgetSeat(coop.code);
-          coop.token = '';
-          coop.seat = -1;
-          coop.status = 'seat_lost';
-        }
-      } else {
-        coop.status = 'room_ended';
+      // 'stop': the server authored a verdict on this seat or this room. Exactly those
+      // two clear anything; a dropped tick does not (ADR-018 item 5).
+      if (kind === 'stop') {
+        applyOutcome(detail || classifyTransport({ status: err && err.status, error: err && err.body && err.body.error }));
+        if (onChange) onChange();
       }
-      if (onChange) onChange();
     },
   });
   poller.start(ms);
@@ -842,7 +935,7 @@ function el(tag, className, text) {
 export function crown(className = 'host-crown') {
   const img = document.createElement('img');
   img.src = CROWN_PATH;
-  img.alt = 'Host';
+  img.alt = t('coop.crown_alt');
   img.className = className;
   img.width = 14;
   img.height = 14;
@@ -899,12 +992,12 @@ function seatState(room, seat, view, row) {
   // A finished table has no "playing": the rail kept calling a seat active next to a
   // result sheet, which read as if the game were still going.
   if (view.won || view.lost) return '—';
-  if (seat.left) return 'left';
-  if (seat.away) return 'away';
-  if (room && room.lobby) return seat.ready === false ? 'not ready' : 'ready';
-  if (view.active) return row.you ? 'your turn' : 'playing';
-  if (view.yielded) return 'yielded';
-  return 'waiting';
+  if (seat.left) return t('coop.seat_left');
+  if (seat.away) return t('coop.seat_away');
+  if (room && room.lobby) return t(seat.ready === false ? 'coop.seat_not_ready' : 'coop.seat_ready');
+  if (view.active) return t(row.you ? 'coop.seat_your_turn' : 'coop.seat_playing');
+  if (view.yielded) return t('coop.seat_yielded');
+  return t('coop.seat_waiting');
 }
 
 // lastPlayThumb is one card plus a xN badge: the smallest thing that says "this seat
@@ -949,7 +1042,7 @@ export function seatRail(room, state, viewerSeat, bubbles, jokers = null) {
     if (row.bot) item.classList.add('is-bot');
     // The state is a word as well as a colour, and the active seat is announced:
     // a rail that leaned on hue alone was unreadable for colour-blind players (F-22).
-    item.setAttribute('aria-label', `${row.name}, ${row.state}, ${row.count} cards`);
+    item.setAttribute('aria-label', t('coop.seat_aria', { name: row.name, state: row.state, cards: row.count }));
     if (row.active) item.setAttribute('aria-current', 'true');
 
     const who = el('span', 'seat-who');
@@ -958,7 +1051,7 @@ export function seatRail(room, state, viewerSeat, bubbles, jokers = null) {
     who.append(el('span', 'seat-name', row.name));
     // A bot seat says so, in the state word: a table must never wonder whether it is
     // playing a person (T7.5).
-    who.append(el('span', 'seat-state', row.bot ? 'bot' : row.state));
+    who.append(el('span', 'seat-state', row.bot ? t('coop.seat_bot') : row.state));
     item.append(who);
     // "6/6", with the limit dimmed: stripping the slash to save width produced "66",
     // which reads as sixty-six cards.
@@ -986,7 +1079,7 @@ export function seatRail(room, state, viewerSeat, bubbles, jokers = null) {
       item.tabIndex = 0;
       item.setAttribute('role', 'button');
       item.dataset.seat = String(seat.seat);
-      item.setAttribute('aria-label', `View the board as ${seat.name}`);
+      item.setAttribute('aria-label', t('coop.seat_view_as', { name: seat.name }));
       if (seat.seat === coop.watchingAs) item.classList.add('is-viewing');
     }
     rail.append(item);
@@ -1008,25 +1101,26 @@ let rulesPending = null;
 // the deal, which is why it lives in the lobby and nowhere else (decision 8).
 function lobbySettings(room, onAction) {
   const panel = el('section', 'lobby-settings');
-  panel.setAttribute('aria-label', 'Table settings');
-  panel.append(el('h2', 'lobby-settings-title', 'Table settings'));
+  const title = t('coop.table_settings');
+  panel.setAttribute('aria-label', title);
+  panel.append(el('h2', 'lobby-settings-title', title));
   const rules = room.rules || {};
   // The deck the table will deal. Co-op limits the choices to the sets that read at
   // four hands; the host picks here, and the deal freezes it (decision 8).
   const deckRow = el('div', 'lobby-decks');
-  deckRow.append(el('span', 'hint', 'Card set'));
+  deckRow.append(el('span', 'hint', t('settings.card_set')));
   const sets = el('div', 'segmented lobby-deck-set');
   const current = room.theme || 'official';
   const deckHints = {
-    official: 'The published Regicide deck (the default).',
-    simple: 'A clean, high-contrast deck that reads at a glance.',
-    '8bit': 'The 8-bit Standard deck with chunky, pixel-art faces.',
-    pokemon: 'Detailed art: hard to read at four hands, and on a phone.',
+    official: t('coop.deck_official_hint'),
+    simple: t('coop.deck_simple_hint'),
+    '8bit': t('coop.deck_8bit_hint'),
+    pokemon: t('coop.deck_pokemon_hint'),
   };
   for (const theme of room.themes || []) {
     const b = el('button', 'seg', DECK_LABELS[theme] || theme);
     b.type = 'button';
-    b.title = `Card set: ${deckHints[theme] || 'The art this table will use.'} Fixed when the host deals.`;
+    b.title = t('coop.deck_title', { hint: deckHints[theme] || t('coop.deck_hint_fallback') });
     b.setAttribute('aria-pressed', String(theme === current));
     b.addEventListener('click', () => {
       if (theme !== current) onAction('theme', theme);
@@ -1056,24 +1150,24 @@ function lobbySettings(room, onAction) {
     return onAction('rules', rulesPending);
   };
 
-  toggles.append(toggle('Chaos (royals mixed in)', rules.chaos, false,
+  toggles.append(toggle(t('coop.rule_chaos'), rules.chaos, false,
     (on) => nextRules({ chaos: on }),
-    'Shuffle all twelve royals into one pile, so a King can open the run. Chaos runs do not enter the leaderboard.'));
-  toggles.append(toggle('Turn passes when a royal falls (easier)', rules.passOnDefeat, false,
+    t('coop.rule_chaos_hint')));
+  toggles.append(toggle(t('coop.rule_pass_on_defeat'), rules.passOnDefeat, false,
     (on) => nextRules({ passOnDefeat: on }),
-    'By default the killing blow is not a rest: the same seat faces the next royal. On, the next seat takes the fresh royal.'));
-  toggles.append(toggle('Exact damage', rules.exactDamage, false,
+    t('coop.rule_pass_on_defeat_hint')));
+  toggles.append(toggle(t('coop.rule_exact_damage'), rules.exactDamage, false,
     (on) => nextRules({ exactDamage: on }),
-    'A royal killed with exactly its remaining health goes face down on top of the tavern and joins a hand when drawn.'));
-  toggles.append(toggle('Spectators', room.allowWatch, false,
+    t('coop.rule_exact_damage_hint')));
+  toggles.append(toggle(t('coop.rule_spectators'), room.allowWatch, false,
     (on) => onAction('watch', on, on ? room.watchHands : false),
-    'People without a seat may watch the table read-only. They cannot act or join a chair.'));
-  toggles.append(toggle('Spectator hands', room.watchHands, !room.allowWatch,
+    t('coop.rule_spectators_hint')));
+  toggles.append(toggle(t('coop.rule_spectator_hands'), room.watchHands, !room.allowWatch,
     (on) => onAction('watch', room.allowWatch, on),
-    'A spectator may look through one player\'s hand at a time. Off: they see the table only.'));
-  toggles.append(toggle('Bots fill missing seats', room.botFill, false,
+    t('coop.rule_spectator_hands_hint')));
+  toggles.append(toggle(t('coop.rule_bot_fill'), room.botFill, false,
     (on) => onAction('botfill', on),
-    'A seat silent for a minute gets a bot until its player touches it again. The bot uses the same rules and cannot see another hand.'));
+    t('coop.rule_bot_fill_hint')));
   panel.append(toggles);
 
   return panel;
@@ -1083,16 +1177,21 @@ function lobbySettings(room, onAction) {
 // so it lives under the seat list with the seats it fills (0.9.8): it used to sit at
 // the bottom of Table settings, below six switches, which is the last place a host
 // looks while filling a table.
+//
+// 1.0.0 removed the strength picker. There is one bot, it is the strong one, and a
+// choice between "strong" and "weaker than the bot we replaced" was a choice nobody
+// should have to make (docs/PLAN-1.0.0.md).
 function lobbyBotRow(room, onAction) {
   const row = el('div', 'lobby-bot-row');
-  const add = el('button', 'ghost small', 'Add a bot');
+  const add = el('button', 'ghost small', t('coop.add_bot'));
   add.type = 'button';
   add.disabled = room.players >= room.capacity;
   add.title = add.disabled
-    ? 'The table is full.'
-    : 'Put a bot in the next free chair. Bots count as seats and take a full turn.';
+    ? t('coop.table_full')
+    : t('coop.add_bot_title');
   add.addEventListener('click', () => onAction('addbot'));
-  row.append(add, el('span', 'hint', 'Bots count as seats.'));
+  row.append(add);
+  if (!add.disabled) row.append(el('span', 'hint', t('coop.bots_count_as_seats')));
   return row;
 }
 
@@ -1105,28 +1204,28 @@ export function lobbyBody(room, onAction) {
   const codeRow = el('div', 'lobby-code-row');
   const code = el('button', 'room-code', room.code);
   code.type = 'button';
-  code.title = 'Copy the room code';
+  code.title = t('coop.copy_room_code');
   code.addEventListener('click', async () => {
     if (await copyToClipboard(room.code)) {
       code.classList.add('is-copied');
       setTimeout(() => code.classList.remove('is-copied'), 1200);
     } else {
       code.classList.add('is-copied');
-      code.textContent = 'select it';
+      code.textContent = t('coop.select_it');
       setTimeout(() => {
         code.classList.remove('is-copied');
         code.textContent = room.code;
       }, 2400);
     }
   });
-  codeRow.append(el('span', 'lobby-label', 'room'), code);
-  const link = el('button', 'ghost lobby-share', 'Copy invite link');
+  codeRow.append(el('span', 'lobby-label', t('coop.room_label')), code);
+  const link = el('button', 'ghost lobby-share', t('coop.copy_invite_link'));
   link.type = 'button';
   link.addEventListener('click', async () => {
     const url = `${location.origin}/?room=${room.code}`;
     if (await copyToClipboard(url)) {
-      link.textContent = 'Copied';
-      setTimeout(() => { link.textContent = 'Copy invite link'; }, 1200);
+      link.textContent = t('coop.copied');
+      setTimeout(() => { link.textContent = t('coop.copy_invite_link'); }, 1200);
       return;
     }
     // Say so, and put the link where it can be read: a silent failure reads as a bug
@@ -1142,16 +1241,16 @@ export function lobbyBody(room, onAction) {
   // The two links belong together: the invite is the seat link, the spectator link is
   // the read-only one, and a host reads both from the same row (playtest 4, note 5).
   if (room.watchLink && isHost()) {
-    const share = el('button', 'ghost lobby-share', 'Copy spectator link');
+    const share = el('button', 'ghost lobby-share', t('coop.copy_spectator_link'));
     share.type = 'button';
     share.addEventListener('click', async () => {
       const url = `${location.origin}${room.watchLink}`;
       if (await copyToClipboard(url)) {
-        share.textContent = 'Copied';
-        setTimeout(() => { share.textContent = 'Copy spectator link'; }, 1200);
+        share.textContent = t('coop.copied');
+        setTimeout(() => { share.textContent = t('coop.copy_spectator_link'); }, 1200);
       } else {
         share.textContent = url;
-        share.title = 'Copy failed — this link is selectable';
+        share.title = t('coop.copy_failed');
       }
     });
     codeRow.append(share);
@@ -1160,10 +1259,13 @@ export function lobbyBody(room, onAction) {
 
   const rules = room.nextRules || {};
   const deck = DECK_LABELS[room.theme] || room.theme;
-  wrap.append(el('p', 'lobby-rules',
-    `${room.players} of ${room.capacity} seated` +
-    `${deck ? ` · ${deck} deck` : ''} · hand limit ${rules.maxHand} · ` +
-    `${rules.jestersInTavern} Jester${rules.jestersInTavern === 1 ? '' : 's'} in the tavern`));
+  // One sentence built from catalogue fragments: the " · " separators are composed here,
+  // because a separator is not copy (the `end.award` rule).
+  const facts = [t('coop.lobby_rules_seated', { players: room.players, capacity: room.capacity })];
+  if (deck) facts.push(t('coop.lobby_rules_deck', { deck }));
+  facts.push(t('coop.lobby_rules_hand_limit', { maxHand: rules.maxHand }));
+  facts.push(t('coop.jesters_in_tavern', { count: rules.jestersInTavern }));
+  wrap.append(el('p', 'lobby-rules', facts.join(' · ')));
 
   const list = el('ol', 'lobby-seats');
   for (const seat of room.seats) {
@@ -1176,20 +1278,24 @@ export function lobbyBody(room, onAction) {
     head.append(el('span', 'seat-name', seat.name));
     head.append(el('span', `seat-dot seat-${SEAT_COLOURS[seat.seat] || 'grey'}`));
     row.append(head);
-    const state = seat.you ? 'you' : (seat.bot ? 'bot' : (seat.left ? 'left' : (seat.away ? 'away' : (seat.ready ? 'ready' : 'waiting'))));
+    const state = seat.you ? t('coop.seat_you')
+      : (seat.bot ? t('coop.seat_bot')
+        : (seat.left ? t('coop.seat_left')
+          : (seat.away ? t('coop.seat_away')
+            : (seat.ready ? t('coop.seat_ready') : t('coop.seat_waiting')))));
     row.append(el('span', 'seat-state', state));
     // The host can free a chair before the deal: the row is the only place where the
     // person to remove is named (note 1).
     if (isHost() && !seat.you) {
-      const remove = el('button', 'ghost small lobby-remove', 'Remove');
+      const remove = el('button', 'ghost small lobby-remove', t('coop.remove_seat'));
       remove.type = 'button';
-      remove.setAttribute('aria-label', `Remove ${seat.name}`);
+      remove.setAttribute('aria-label', t('coop.remove_seat_aria', { name: seat.name }));
       remove.addEventListener('click', () => onAction('kick', seat.seat));
       row.append(remove);
       if (!seat.bot) {
-        const bot = el('button', 'ghost small lobby-bot', 'Bot');
+        const bot = el('button', 'ghost small lobby-bot', t('coop.bot_action'));
         bot.type = 'button';
-        bot.title = 'A bot plays this seat until the player returns';
+        bot.title = t('coop.bot_action_title');
         bot.addEventListener('click', () => onAction('bot', seat.seat, true));
         row.append(bot);
       }
@@ -1202,8 +1308,8 @@ export function lobbyBody(room, onAction) {
     // No aria-label and no seat dot: the row's own text names it, a second label
     // announces twice, and a colourless dot class had no rule to fill (review NITs).
     const empty = el('li', 'lobby-seat is-empty');
-    empty.append(el('span', 'seat-head', 'Empty chair'));
-    empty.append(el('span', 'seat-state', 'empty'));
+    empty.append(el('span', 'seat-head', t('coop.empty_chair')));
+    empty.append(el('span', 'seat-state', t('coop.seat_empty')));
     list.append(empty);
   }
   wrap.append(list);
@@ -1220,27 +1326,104 @@ export function lobbyBody(room, onAction) {
   // not have to be searched for, and a disabled button with its reason says what is
   // left to do.
   if (isHost()) {
-    const start = el('button', 'primary', 'Start the game');
+    const start = el('button', 'primary', t('coop.start_game'));
     start.type = 'button';
     start.disabled = !room.startable;
-    start.title = 'Deal the cards with the current table and its settings.';
+    start.title = t('coop.start_game_title');
     start.addEventListener('click', () => onAction('start'));
     actions.append(start);
     if (!room.startable) {
       actions.append(el('p', 'lobby-wait', (room.players || 0) < 2
-        ? 'Fill another chair — add a bot or share the code.'
-        : 'Waiting for everyone to be ready.'));
+        ? t('coop.wait_fill_chair')
+        : t('coop.wait_everyone_ready')));
     }
   } else if (room.startable) {
     // The pre-0.9.8 line passed an attrs object where this module's el() takes a
     // class string, so the guest's waiting line rendered as an empty paragraph with
     // class "[object Object]" — invisible for as long as it has existed.
-    actions.append(el('p', 'lobby-wait', 'Everyone is ready — waiting for the host to deal.'));
+    actions.append(el('p', 'lobby-wait', t('coop.wait_host_deal')));
   }
   if (actions.childElementCount) wrap.append(actions);
 
   // Table settings are the host's, and they are frozen at the deal: the server
   // refuses them from anyone else and after the cards are out (decision 8).
   if (isHost()) wrap.append(lobbySettings(room, onAction));
+  return wrap;
+}
+
+// rematchLobbyBody draws the room after a finished game from rematchLobbyModel's answer
+// (ADR-018 / D-102): the same code and the same seats with their crown, the result and
+// the log still reachable, and the host's Start as the only deal. It is deliberately not
+// lobbyBody: the chairs are fixed, the settings are frozen at the deal, and there is no
+// ready control in this client, so every control the waiting room offers would refuse.
+// The guest used to get a full-screen end sheet over this screen instead of it.
+export function rematchLobbyBody(model, onAction) {
+  const wrap = el('div', 'lobby-inner rematch-lobby');
+  if (!model) return wrap;
+
+  const codeRow = el('div', 'lobby-code-row');
+  const code = el('button', 'room-code', model.code);
+  code.type = 'button';
+  code.title = t('coop.copy_room_code');
+  code.addEventListener('click', async () => {
+    if (await copyToClipboard(model.code)) {
+      code.classList.add('is-copied');
+      setTimeout(() => code.classList.remove('is-copied'), 1200);
+    }
+  });
+  codeRow.append(el('span', 'lobby-label', t('coop.room_label')), code);
+  wrap.append(codeRow);
+
+  for (const line of model.lines) wrap.append(el('p', 'lobby-rules', line.text));
+
+  const list = el('ol', 'lobby-seats');
+  for (const seat of model.seats) {
+    const row = el('li', 'lobby-seat');
+    if (seat.crown) row.classList.add('is-host');
+    if (seat.you) row.classList.add('is-you');
+    if (seat.away) row.classList.add('is-away');
+    const head = el('span', 'seat-head');
+    if (seat.crown) head.append(crown());
+    head.append(el('span', 'seat-name', seat.name));
+    head.append(el('span', `seat-dot seat-${SEAT_COLOURS[seat.seat] || 'grey'}`));
+    row.append(head);
+    // What the chair is now. A seat that left or was taken by a bot keeps its label
+    // through the rematch: the seat is not renamed or emptied by Play again.
+    const state = seat.you ? t('coop.seat_you')
+      : seat.bot ? t('coop.seat_bot')
+        : seat.left ? t('coop.seat_left')
+          : seat.away ? t('coop.seat_away') : t('coop.seat_ready');
+    row.append(el('span', 'seat-state', state));
+    list.append(row);
+  }
+  wrap.append(list);
+
+  const actions = el('div', 'lobby-actions');
+  if (model.start) {
+    const start = el('button', 'primary', model.start.label);
+    start.type = 'button';
+    start.disabled = !model.start.enabled;
+    start.title = t('coop.rematch_start_title');
+    start.addEventListener('click', () => onAction('start'));
+    actions.append(start);
+    if (model.start.note) actions.append(el('p', 'lobby-wait', model.start.note));
+  }
+  if (model.waiting) actions.append(el('p', 'lobby-wait', model.waiting));
+  // The finished game stays reachable here because the server rotates the log on Start,
+  // not on Play again (D-102 item 3). One disclosure, as on the end sheet.
+  if (model.log) {
+    const details = el('details', 'log-replay');
+    details.append(el('summary', 'ghost', model.log.label));
+    const inner = el('div', 'log-replay-actions');
+    for (const child of model.log.children) {
+      const button = el('button', 'ghost', child.label);
+      button.type = 'button';
+      button.addEventListener('click', () => onAction(child.id));
+      inner.append(button);
+    }
+    details.append(inner);
+    actions.append(details);
+  }
+  if (actions.childElementCount) wrap.append(actions);
   return wrap;
 }

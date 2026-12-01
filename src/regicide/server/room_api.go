@@ -29,6 +29,10 @@ type roomResponse struct {
 	Lobby      bool                `json:"lobby"`
 	Room       *publicRoom         `json:"room,omitempty"`
 	State      *engine.ClientState `json:"state,omitempty"`
+	// StateBehind says the table's saved state is behind and the next action catches
+	// it up (T2.4). Seat answers only: a spectator has no seat, so a watch answer
+	// never sets it.
+	StateBehind bool `json:"stateBehind,omitempty"`
 }
 
 // publicRoom is the client-safe room book: names and readiness, never a token hash.
@@ -41,6 +45,11 @@ type publicRoom struct {
 	Players   int  `json:"players"`
 	OpenHands bool `json:"openHands"`
 	Lobby     bool `json:"lobby"`
+	// Rematch says the game is over and the same seats are waiting for the next deal
+	// (D-102). Lobby stays false here: the room has been dealt to, and its board, log and
+	// result are still served. This is the field a client uses to show the rematch lobby
+	// instead of the end sheet.
+	Rematch   bool `json:"rematch,omitempty"`
 	Startable bool `json:"startable"`
 	// Cancelled ends the table for everyone; the reason travels with it so the other
 	// seats see "the host closed the table" instead of a missing room.
@@ -104,6 +113,9 @@ type publicRoomSeat struct {
 	// Left says the player chose to leave a dealt game. The seat stays (the rules
 	// never shrink) and is labelled differently from an away seat.
 	Left bool `json:"left,omitempty"`
+	// Kicked says the host removed this player from a dealt table. It is separate from Left because it is
+	// not the player's choice, and the record treats it differently (neither win nor loss).
+	Kicked bool `json:"kicked,omitempty"`
 	// RejoinLive is true while a reconnect link the host minted is still usable.
 	// The link itself is never sent back: the host's browser keeps it.
 	RejoinLive bool `json:"rejoinLive,omitempty"`
@@ -174,8 +186,10 @@ type botFillRequest struct {
 
 // viewRoom projects a room for one seat. A token hash must never leave the server.
 // viewRoomLocked builds the room view. The caller must hold sess.mu: it reads the
-// seat book, the watcher map and the pending rules (F-3).
-func viewRoomLocked(sess *Session, viewer int, now time.Time) *publicRoom {
+// seat book, the watcher map and the pending rules (F-3). names is the projection's
+// single snapshot of the seat book (see seatNamesLocked) -- the seat list must not
+// read names itself, or the room view and the board's rail can describe two instants.
+func viewRoomLocked(sess *Session, viewer int, now time.Time, names map[int]string) *publicRoom {
 	if sess.Room == nil {
 		return nil
 	}
@@ -190,6 +204,7 @@ func viewRoomLocked(sess *Session, viewer int, now time.Time) *publicRoom {
 		Capacity: roomCapacity,
 		Players:  players,
 		Lobby:    sess.Room.Lobby,
+		Rematch:  sess.Room.Rematch,
 		Themes:   coopThemeOrder,
 		Seats:    make([]publicRoomSeat, 0, players),
 	}
@@ -234,7 +249,11 @@ func viewRoomLocked(sess *Session, viewer int, now time.Time) *publicRoom {
 	if sess.Room.AllowWatch {
 		out.WatchLink = "/?room=" + sess.Room.Code + "&watch=1"
 	}
-	if sess.Room.Lobby && players >= 2 {
+	// A rematch lobby is dealt from with the same rule as a fresh one: every seat ready,
+	// and at least two. Ready survives /again for exactly this reason. A cancelled waiting
+	// room is not startable: Cancel leaves the rematch state set, and offering a deal on a
+	// closed table would be a button whose only answer is 409.
+	if (sess.Room.Lobby || sess.Room.Rematch) && !sess.Room.Cancelled && players >= 2 {
 		ready := true
 		for _, seat := range sess.Room.Seats {
 			if !seat.Ready {
@@ -246,8 +265,9 @@ func viewRoomLocked(sess *Session, viewer int, now time.Time) *publicRoom {
 	for _, seat := range sess.Room.Seats {
 		idle := now.Sub(seat.LastSeen)
 		// The table is stopped when the seat that must act is the one that went
-		// quiet (or left); that is the moment the host is offered the choices.
-		if seat.Seat == activeSeat && !sess.Room.Lobby && (seat.Left || idle > awayAfter) {
+		// quiet (or left); that is the moment the host is offered the choices. A rematch
+		// lobby has no seat that must act — the game is over — so nothing is waited for.
+		if seat.Seat == activeSeat && !sess.Room.Lobby && !sess.Room.Rematch && (seat.Left || idle > awayAfter) {
 			out.WaitingFor = seat.Name
 			out.WaitingLeft = seat.Left
 		}
@@ -263,13 +283,14 @@ func viewRoomLocked(sess *Session, viewer int, now time.Time) *publicRoom {
 		host := viewer >= 0 && viewer == sess.Room.HostSeat
 		row := publicRoomSeat{
 			Seat:        seat.Seat,
-			Name:        seat.Name,
+			Name:        names[seat.Seat],
 			Ready:       seat.Ready,
 			You:         seat.Seat == viewer,
 			Away:        !seat.Left && idle > awayAfter,
 			IdleSeconds: int(idle.Seconds()),
 			Bot:         seat.Bot,
 			Left:        seat.Left,
+			Kicked:      seat.Kicked,
 		}
 		if host {
 			row.Takeable = seat.Left || idle > takeAfter
@@ -322,13 +343,16 @@ func (s *Server) handleRooms(w http.ResponseWriter, r *http.Request) {
 		}
 		sess, seat, token, err := s.store.CreateRoomWith(theme, rules, req.OpenHands, req.Seed, JokerPick{Pair: req.Jokers, Custom: req.JokersCustom})
 		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			writeRoomError(w, err)
 			return
 		}
 		// One projection, taken under one lock: the code, the room view and the
 		// lobby flag describe the same instant (F-3).
+		if acct, ok := s.auth.Identity(r); ok {
+			s.store.SetSeatAccount(sess, 0, acct.Sub)
+		}
 		p := s.store.ProjectFor(sess, seat)
-		resp := roomResponse{Code: p.Room.Code, Seat: seat, Token: token, Seq: p.Seq, Lobby: p.Lobby, Room: p.Room}
+		resp := roomResponse{Code: p.Room.Code, Seat: seat, Token: token, Seq: p.Seq, Lobby: p.Lobby, Room: p.Room, StateBehind: p.StateBehind}
 		if p.HasGame {
 			resp.State = &p.State
 		}
@@ -378,13 +402,23 @@ func (s *Server) handleRoomRoutes(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "slow down"})
 			return
 		}
-		seat, token, err := s.store.JoinRoom(sess)
+		sub := ""
+		if acct, ok := s.auth.Identity(r); ok {
+			sub = acct.Sub
+		}
+		seat, token, err := s.store.JoinRoomWithAccount(sess, sub)
 		if err != nil {
 			writeRoomError(w, err)
 			return
 		}
 		p := s.store.ProjectFor(sess, seat)
-		resp := roomResponse{Code: p.Room.Code, Seat: seat, Token: token, Seq: p.Seq, Lobby: p.Lobby, Room: p.Room}
+		// Bind only before the deal, and let the store decide: checking the lobby here and setting the
+		// account there is two locks, and a host's Start can close the lobby in between. A seat taken
+		// over mid-game is a seat whose owner we do not know when it matters, and crediting whoever
+		// joins afterwards is mid-run adoption: the run counts for an account signed in before the
+		// game started, or for nobody. A rematch lobby is the one dealt state whose next game has not
+		// been dealt yet, so the store binds a signed-in join there too (T1.7).
+		resp := roomResponse{Code: p.Room.Code, Seat: seat, Token: token, Seq: p.Seq, Lobby: p.Lobby, Room: p.Room, StateBehind: p.StateBehind}
 		if p.HasGame {
 			resp.State = &p.State
 		}
@@ -413,7 +447,7 @@ func (s *Server) handleRoomRoutes(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		p := s.store.ProjectFor(sess, target)
-		resp := roomResponse{Code: p.Room.Code, Seat: target, Token: token, Seq: p.Seq, Lobby: p.Lobby, Room: p.Room}
+		resp := roomResponse{Code: p.Room.Code, Seat: target, Token: token, Seq: p.Seq, Lobby: p.Lobby, Room: p.Room, StateBehind: p.StateBehind}
 		if p.HasGame {
 			resp.State = &p.State
 		}
@@ -440,7 +474,9 @@ func (s *Server) handleRoomRoutes(w http.ResponseWriter, r *http.Request) {
 			}
 			// F-25: a table that has been dealt is cancelled, not deleted. Deleting it
 			// took the log with it, and the other seats got a bare 404 instead of the
-			// reason. A lobby is nobody's record, so it still goes.
+			// reason. A lobby is nobody's record, so it still goes. A room waiting for a
+			// rematch is dealt to, so it is cancelled too: cancelling the very table that
+			// still holds the finished game and its log would lose both (D-102 item 4).
 			_, _, started := s.store.lobbyFacts(sess)
 			if started {
 				if err := s.store.Cancel(sess, seat); err != nil {
@@ -638,6 +674,7 @@ func (s *Server) handleRoomRoutes(w http.ResponseWriter, r *http.Request) {
 			methodNotAllowed(w, "POST")
 			return
 		}
+		// No body: 1.0.0 has one bot and no level to choose (docs/PLAN-1.0.0.md).
 		seatNo, err := s.store.AddBotSeat(sess, seat)
 		if err != nil {
 			writeRoomError(w, err)
@@ -647,7 +684,7 @@ func (s *Server) handleRoomRoutes(w http.ResponseWriter, r *http.Request) {
 		// The answer is the host's own view with the new chair's number beside it: the
 		// lobby names the bot it just added without another round trip.
 		p := s.store.ProjectFor(sess, seat)
-		resp := roomResponse{Code: p.Room.Code, Seat: seat, Seq: p.Seq, Lobby: p.Lobby, Room: p.Room}
+		resp := roomResponse{Code: p.Room.Code, Seat: seat, Seq: p.Seq, Lobby: p.Lobby, Room: p.Room, StateBehind: p.StateBehind}
 		if p.HasGame {
 			resp.State = &p.State
 		}
@@ -782,6 +819,11 @@ func (s *Server) handleRoomRoutes(w http.ResponseWriter, r *http.Request) {
 			writeRoomError(w, err)
 			return
 		}
+		// The host is a relay here, not the new player: binding the host's account to the handed-over
+		// seat credited the host with someone else's game. The seat is therefore left unowned, and it
+		// stays that way -- a run counts only for an account signed in before the deal, so nothing
+		// downstream may adopt it later (ADR-016).
+		s.store.SetSeatAccount(sess, target, "")
 		// The answer is the *target's* view with the target's new token: the host's
 		// browser is a relay for the new device, and a projection of the host's own
 		// seat would bootstrap nothing (F-28).
@@ -793,7 +835,7 @@ func (s *Server) handleRoomRoutes(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) writeRoomState(w http.ResponseWriter, sess *Session, seat int, token string) {
 	p := s.store.ProjectFor(sess, seat)
-	resp := roomResponse{Code: p.Room.Code, Seat: seat, Token: token, Seq: p.Seq, Lobby: p.Lobby, Room: p.Room}
+	resp := roomResponse{Code: p.Room.Code, Seat: seat, Token: token, Seq: p.Seq, Lobby: p.Lobby, Room: p.Room, StateBehind: p.StateBehind}
 	if p.HasGame {
 		resp.State = &p.State
 	}
@@ -814,6 +856,9 @@ func (s *Server) handleRoomAction(w http.ResponseWriter, r *http.Request, sess *
 		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "slow_down"})
 		return
 	}
+	// No binding here, deliberately. A run counts only for an account signed in before the deal, so an
+	// action must never attach one: binding on the first signed-in action would credit a player who
+	// signed in mid-game, which is the adoption half of the rule this feature exists to respect.
 	act, err := decodeAction(req.Action)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
@@ -830,21 +875,12 @@ func (s *Server) handleRoomAction(w http.ResponseWriter, r *http.Request, sess *
 	if expected < 0 {
 		expected = 0
 	}
+	// Acting is presence: a seat a bot is holding becomes the human's again before the action applies, or a
+	// retained seat token could play a bot's chair while everyone else still sees "bot" (hy4's recheck).
+	s.store.ActAsSeat(sess, seat)
 	_, events, _, err := s.store.ApplyFor(sess, seat, req.ActionID, expected, act)
 	if err != nil {
-		if errors.Is(err, ErrNotYourTurn) || errors.Is(err, ErrStaleSeq) ||
-			errors.Is(err, ErrRoomStarted) || errors.Is(err, ErrCancelled) {
-			// A refusal always carries the caller's own current state, so a
-			// desynchronised client repairs itself in one round trip.
-			p := s.store.ProjectFor(sess, seat)
-			writeJSON(w, statusForRoomError(err), map[string]any{
-				"error": err.Error(),
-				"seq":   p.Seq,
-				"state": p.State,
-			})
-			return
-		}
-		writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+		s.writeActionError(w, sess, seat, err)
 		return
 	}
 	p := s.store.ProjectFor(sess, seat)
@@ -856,7 +892,36 @@ func (s *Server) handleRoomAction(w http.ResponseWriter, r *http.Request, sess *
 		Seq    int                `json:"seq"`
 		State  engine.ClientState `json:"state"`
 		Events []engine.Event     `json:"events,omitempty"`
-	}{Code: p.Room.Code, Seat: seat, Seq: p.Seq, State: p.State, Events: events})
+		// The action's own snapshot is a confirmed write that has landed by the time
+		// this answer is built, so the saved state is normally current here; a drop
+		// that landed while the write was in flight still says otherwise (T2.4).
+		StateBehind bool `json:"stateBehind,omitempty"`
+	}{Code: p.Room.Code, Seat: seat, Seq: p.Seq, State: p.State, Events: events, StateBehind: p.StateBehind})
+}
+
+// writeActionError answers a failed ApplyFor. A refusal always carries the caller's own
+// current state, so a desynchronised client repairs itself in one round trip. It carries
+// stateBehind too: the browser adopts this body (app.js actRoom), and an absent flag reads
+// as "caught up", so an out-of-turn tap — the commonest refusal — used to clear a true
+// saved-state warning (T2.4a). Everything else goes through writeRoomError: ApplyFor is
+// queued today, but the day it waits for its snapshot a write failure must be redacted like
+// every other write-path error, not shipped as err.Error() in a 400 with the data-dir path
+// (T2.2d P2-2).
+func (s *Server) writeActionError(w http.ResponseWriter, sess *Session, seat int, err error) {
+	if errors.Is(err, ErrNotYourTurn) || errors.Is(err, ErrStaleSeq) ||
+		errors.Is(err, ErrRoomStarted) || errors.Is(err, ErrCancelled) {
+		p := s.store.ProjectFor(sess, seat)
+		writeJSON(w, statusForRoomError(err), map[string]any{
+			"error": err.Error(),
+			"seq":   p.Seq,
+			"state": p.State,
+			// The projection is read in the same critical section as the state above, so
+			// the repaired board and the warning describe the same instant.
+			"stateBehind": p.StateBehind,
+		})
+		return
+	}
+	writeRoomError(w, err)
 }
 
 // seatFromRequest reads X-Regicide-Seat: <seat>:<token> and authenticates it.
@@ -1037,11 +1102,35 @@ func statusForRoomError(err error) int {
 		return http.StatusBadRequest
 	case errors.Is(err, ErrNoRoom):
 		return http.StatusNotFound
+	// The write path failed, the action did not: the request can be repeated, and a
+	// retry is what the client is told. Before this case write-path errors fell through to
+	// 400 with the raw error text, which for a filesystem failure names the data dir (R2-2).
+	case errors.Is(err, errWriteWaitTimeout), errors.Is(err, errWriteQueueFull),
+		errors.Is(err, errActionSaveFailed):
+		return http.StatusServiceUnavailable
+	case errors.Is(err, errWriteFailed):
+		return http.StatusInternalServerError
 	default:
 		return http.StatusBadRequest
 	}
 }
 
 func writeRoomError(w http.ResponseWriter, err error) {
-	writeJSON(w, statusForRoomError(err), map[string]string{"error": err.Error()})
+	status := statusForRoomError(err)
+	if status >= http.StatusInternalServerError {
+		// The write-path errors carry a deadline or a raw filesystem error; the player gets
+		// a code it can act on, never the detail. The cause is in the server log.
+		code := "log_unavailable"
+		switch {
+		case errors.Is(err, errUnconfirmedAction):
+			// The first attempt's save may still land: retrying this id is the right move.
+			code = "log_busy"
+		case errors.Is(err, errActionSaveFailed):
+			// This id can never confirm: retrying it is futile, the board must be re-read.
+			code = "log_lost"
+		}
+		writeJSON(w, status, map[string]string{"error": code})
+		return
+	}
+	writeJSON(w, status, map[string]string{"error": err.Error()})
 }

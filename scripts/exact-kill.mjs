@@ -14,7 +14,7 @@ import net from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Browser, sleep } from './browse.mjs';
+import { Browser, sleep } from './user-test/browse.mjs';
 
 const ROOT = fileURLToPath(new URL('..', import.meta.url));
 const SEED = 'EXACTKILL-0';
@@ -67,14 +67,45 @@ try {
   await browser.waitFor('document.querySelector("#seed-input")', 8000);
   await browser.type('#seed-input', SEED);
   await browser.click('#btn-start');
-  // Under the gate's parallel load the submit listener can be a beat behind the
-  // typed value; one retry turns a harness race into a second click, not a failure.
+  // Under the gate's parallel load a click can land before the submit listener is attached,
+  // and then the form submits natively: the page reloads with an EMPTY seed field. The old
+  // retry clicked again into that reloaded page and quietly started a RANDOM deal, so the
+  // failure showed up 15 seconds later as "no 10C in hand" — a mystery, and the source of this
+  // lane's one-in-three flake. A retry has to retype the seed, and the deal is then checked.
+  // Wait generously for the FIRST click. A short wait is what made this lane stack two games:
+  // the retry fired while the first was still starting, the setup form had already cleared the
+  // seed field, and the second game dealt at random.
   let started = await browser.waitFor(
-    'window.__regicide && window.__regicide.state() && window.__regicide.state().enemy', 5000);
+    'window.__regicide && window.__regicide.state() && window.__regicide.state().enemy', 15000);
   if (!started) {
+    // Only retry if we are demonstrably still on the setup screen — a running game means the
+    // click worked and the wait simply lost the race.
+    const onSetup = await browser.eval('Boolean(document.querySelector("#seed-input"))');
+    if (onSetup) {
+      await browser.type('#seed-input', SEED);
+      await browser.click('#btn-start');
+      started = await browser.waitFor(
+        'window.__regicide && window.__regicide.state() && window.__regicide.state().enemy', 15000);
+    }
+  }
+  if (!started) throw new Error('the game never started');
+
+  const readDeal = () => browser.eval(`(() => { const s = window.__regicide.state(); return {
+    enemy: s.enemy && s.enemy.id, health: s.enemyHealth, hand: s.hand.map((c) => c.id),
+    exact: s.rules.exactDamage, tavern: s.tavernCount,
+  }; })()`);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const deal = await readDeal();
+    if (deal.enemy === 'JS' && deal.hand.includes('10C')) break;
+    // The seed did not take: start over from a fresh page rather than retyping into a half-started game.
+    await browser.open(`${base}/`);
+    await browser.waitFor('document.querySelector("#theme-choices button") && window.__regicide', 15000);
+    await browser.waitFor('document.querySelector("#seed-input")', 8000);
+    await browser.type('#seed-input', SEED);
     await browser.click('#btn-start');
-    started = await browser.waitFor(
-      'window.__regicide && window.__regicide.state() && window.__regicide.state().enemy', 12000);
+    const up = await browser.waitFor(
+      'window.__regicide && window.__regicide.state() && window.__regicide.state().enemy', 15000);
+    if (!up) throw new Error('the game never started after a reseed');
   }
 
   const before = await browser.eval(`(() => { const s = window.__regicide.state(); return {
@@ -82,6 +113,10 @@ try {
     exact: s.rules.exactDamage, tavern: s.tavernCount,
   }; })()`);
   check('exact.seededDeal', before.enemy === 'JS' && before.health === 20 && before.exact === true && before.hand.includes('10C'), JSON.stringify(before));
+  if (before.enemy !== 'JS' || !before.hand.includes('10C')) {
+    // Say what actually went wrong instead of waiting 15 s for a card that was never dealt.
+    throw new Error(`seeded deal did not apply: enemy=${before.enemy} hand=${before.hand.join(',')}`);
+  }
 
   await browser.waitFor('document.querySelector(\'#hand .card[data-card="10C"]\')', 15000);
   await browser.click('#hand .card[data-card="10C"]');

@@ -93,14 +93,18 @@ func (r *Replay) Build() (engine.Game, error) {
 	if h.NumPlayers <= 0 {
 		return engine.Game{}, fmt.Errorf("header: numPlayers %d", h.NumPlayers)
 	}
-	return engine.NewGame(engine.SetupOptions{
+	// A lesson's replay carries the authored board; without it every lesson replay rebuilt the seeded deal
+	// and failed its own hashes (F8). Everything else has no opening and takes the plain path.
+	g, err := engine.NewGameWithOpening(engine.SetupOptions{
 		Seed:       h.Seed,
 		SeedRandom: h.SeedRandom,
 		Theme:      h.Theme,
 		Jokers:     h.Jokers,
 		Rules:      h.Rules,
 		NumPlayers: h.NumPlayers,
-	}, engine.NewSeededRand(h.Seed)), nil
+		Opening:    h.Opening,
+	}, engine.NewSeededRand(h.Seed))
+	return g, err
 }
 
 // Summary is the human-facing shape of a finished game.

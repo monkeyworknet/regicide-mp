@@ -3,12 +3,20 @@
 
 :root {
   accent-color: var(--gold); /* radios, checkboxes, range fill */
-  --felt: #12312a;
-  --felt-deep: #0d241f;
-  --panel: #1b4038;
-  --panel-2: #245046;
+  /* Cobalt is the shell (D-93): sampled from the orb at www.cobaltorb.com
+     (`orb.png`, saturated core #102040 … #204060). Green lives behind
+     body[data-felt='green'] below. Every felt-dependent colour is a token here, so
+     a choice is one attribute rather than a rewritten rule. */
+  --felt: #14294a;
+  --felt-deep: #0a1630;
+  --panel: #1d3a66;
+  --panel-2: #27497f;
+  --glow-top: #2b5a96;
+  --glow-bottom: #071224;
+  --topbar-bg: rgba(10, 22, 48, 0.75);
+  --field-bg: rgba(7, 16, 34, 0.72);
   --ink: #f2f0e6;
-  --ink-dim: #b9cfc5; /* lightened for living-room legibility on a 390 px screen */
+  --ink-dim: #b8cbe6; /* cool light, checked on a 390 px screen in the layout lane */
   --gold: #d4a017;
   --danger: #c0392b;
   --heal: #3fa66b;
@@ -17,7 +25,7 @@
   --red-suit: #b3312a;
   --black-suit: #1b1b1b;
   /* seat colours: one order everywhere — rail, dots, log marks (D-46). The fourth
-     seat is drawn light so a black seat still reads on a black-green table. */
+     seat is drawn light so a black seat still reads on a dark table. */
   --seat-red: #c0392b;
   --seat-blue: #3f7fbf;
   --seat-green: #3fa66b;
@@ -36,11 +44,25 @@ html, body {
   min-height: 100%;
   color: var(--ink);
   background:
-    radial-gradient(120% 80% at 50% -10%, #1f5044 0%, transparent 60%),
-    radial-gradient(90% 60% at 50% 110%, #0b1f1a 0%, transparent 60%),
+    radial-gradient(120% 80% at 50% -10%, var(--glow-top) 0%, transparent 60%),
+    radial-gradient(90% 60% at 50% 110%, var(--glow-bottom) 0%, transparent 60%),
     var(--felt);
   font: 16px/1.5 ui-sans-serif, system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
   -webkit-text-size-adjust: 100%;
+}
+
+/* The second table (D-93): the green felt the game shipped with through 1.0.0, kept as a
+   setting. Cobalt is the default and lives in :root above; there are deliberately only two. */
+body[data-felt='green'] {
+  --felt: #12312a;
+  --felt-deep: #0d241f;
+  --panel: #1b4038;
+  --panel-2: #245046;
+  --glow-top: #1f5044;
+  --glow-bottom: #0b1f1a;
+  --topbar-bg: rgba(13, 36, 31, 0.75);
+  --field-bg: rgba(9, 26, 23, 0.7);
+  --ink-dim: #b9cfc5;
 }
 
 body { padding-bottom: env(safe-area-inset-bottom); overflow-x: hidden; }
@@ -52,7 +74,7 @@ body { padding-bottom: env(safe-area-inset-bottom); overflow-x: hidden; }
   gap: var(--gap);
   padding: 12px clamp(12px, 3vw, 28px);
   border-bottom: 1px solid rgba(212, 160, 23, 0.18);
-  background: rgba(13, 36, 31, 0.75);
+  background: var(--topbar-bg);
   backdrop-filter: blur(6px);
   position: sticky;
   top: 0;
@@ -107,6 +129,9 @@ button { font: inherit; color: inherit; cursor: pointer; }
 /* A disabled call to action is not a control: a focus ring on it told a waiting seat
    "press this" and nothing happened (note 5). */
 .primary:disabled:focus-visible { outline: none; }
+/* A5.2: the destructive pill (Abandon, the yield confirm) has no chrome of its own, so
+   the keyboard ring is the sheet's token, not the browser default blue. */
+.danger:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }
 
 main { max-width: 1280px; margin: 0 auto; padding: clamp(12px, 3vw, 28px); }
 
@@ -158,6 +183,10 @@ main { max-width: 1280px; margin: 0 auto; padding: clamp(12px, 3vw, 28px); }
   cursor: pointer;
   min-height: 0;
 }
+/* A5.2: a gold underlined word is a button, and it wears .linklike's ring. Without a
+   rule of its own it fell back to the browser's blue, which is the one colour the
+   felt cannot show. */
+.linkish:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }
 .field { display: grid; gap: 8px; border: 0; padding: 0; margin: 0; }
 .field > span, .field legend { font-size: 13px; color: var(--ink-dim); }
 .field em { font-style: normal; color: rgba(169, 194, 184, 0.7); }
@@ -166,7 +195,7 @@ input[type='text'] {
   padding: 10px 14px;
   border-radius: var(--radius);
   border: 1px solid rgba(242, 240, 230, 0.25);
-  background: rgba(9, 26, 23, 0.7);
+  background: var(--field-bg);
   color: var(--ink);
   font: inherit;
 }
@@ -244,6 +273,14 @@ input[type='text']:focus { outline: 2px solid var(--gold); outline-offset: 1px; 
 .enemy-card .card { --card-w: clamp(96px, 26vw, 168px); cursor: default; }
 .enemy-card.is-inspectable .card { cursor: zoom-in; }
 .enemy-card.is-inspectable .card:active { transform: scale(0.98); }
+/* A5.2: the royal's slot is the button (role=button, tabIndex 0 — A5.1), so it wears
+   the same gold focus ring the hand cards do. The radius is set here, the way
+   .switch:focus-visible does, so the unfocused slot keeps its square corners. */
+.enemy-card.is-inspectable:focus-visible {
+  outline: 3px solid var(--gold);
+  outline-offset: 3px;
+  border-radius: 12px;
+}
 
 /* The royal and its counters share a row. Stacked beside the card they cost
    nothing vertically, which is the hand's gain: two rows of cards fit a phone. */
@@ -390,6 +427,34 @@ body.is-coop #pile-discard[hidden] { display: none; }
   color: #1a1206;
   background: var(--gold);
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.55);
+}
+/* The royal's own immunity mark (B11): co-op hides the enemy head row, and with it
+   #immunity-badge, so the royal carries the ⊘ itself. The mark stays after a Jester
+   breaks the block — struck through in the same green .badge.is-broken uses — because
+   the hand cards lose their own mark at that exact moment, and "broken" needs a shape
+   on the board. Sized from the card it sits on, so the bigger royal gets a bigger mark. */
+.card .royal-immunity {
+  position: absolute;
+  top: 3px;
+  right: 3px;
+  z-index: 2;
+  width: calc(var(--card-w-local, 96px) * 0.22);
+  height: calc(var(--card-w-local, 96px) * 0.22);
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  font-size: calc(var(--card-w-local, 96px) * 0.13);
+  line-height: 1;
+  color: #1a1206;
+  background: var(--gold);
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.55);
+}
+/* Same greens .badge.is-broken uses for "broken" (no green token exists for broken
+   states — --heal is the health token — so the badge's own values are reused verbatim). */
+.card .royal-immunity.power-broken {
+  background: #b9e8c6;
+  border: 1px solid rgba(90, 190, 120, 0.55);
+  text-decoration: line-through;
 }
 
 .card-img {
@@ -561,15 +626,56 @@ body.is-coop #pile-discard[hidden] { display: none; }
 #card-tip .tip-note { display: block; color: var(--ink-dim); margin-top: 4px; font-size: 11.5px; }
 
 /* ---------- overlays ---------- */
-.overlay {
+/* Native <dialog> + showModal(): top layer, inert page, focus containment, Esc
+   + back-gesture dismissal, focus return to the invoker. No manual trap, no
+   body overflow lock. */
+dialog {
+  border: none;
+  padding: 0;
+  margin: auto;
+  background: transparent;
+  color: inherit;
+  max-width: none;
+  max-height: none;
+  width: auto;
+  height: auto;
+}
+dialog:modal {
+  /* Fill the viewport: the dialog element IS the dismiss area, so it has to reach the
+     edges. The UA default leaves a ~14px dead margin (max-width: calc(100% - 2em - 6px))
+     in which a click lands on the page and not the backdrop. */
   position: fixed;
   inset: 0;
-  z-index: 70;
+  margin: 0;
+  width: auto;
+  height: auto;
+  max-width: none;
+  max-height: none;
   display: grid;
   place-items: center;
   padding: 16px;
+  background: transparent;
+  overscroll-behavior: contain;
+  opacity: 1;
+  transform: scale(1);
+  transition: opacity 150ms ease, transform 150ms ease, overlay 150ms ease allow-discrete;
+  transition-behavior: allow-discrete;
+  @starting-style {
+    opacity: 0;
+    transform: scale(0.98);
+  }
+}
+dialog::backdrop {
   background: rgba(5, 14, 12, 0.72);
   backdrop-filter: blur(4px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+  opacity: 1;
+  transition: opacity 150ms ease, overlay 150ms ease allow-discrete;
+  transition-behavior: allow-discrete;
+  @starting-style {
+    opacity: 0;
+  }
 }
 .sheet {
   width: min(560px, 100%);
@@ -606,6 +712,12 @@ body.is-coop #pile-discard[hidden] { display: none; }
    two identical footnotes (panel note). Quieter, but still AA on the sheet surface:
    the first attempt measured 3.88:1; this one measures 5.25:1. */
 .hint.hint-note { color: #93a0ac; font-size: 12px; }
+/* The home page's policy links: part of the page, not a modal, and small enough that the entry row
+   keeps every pixel of its width. */
+.legal-links { margin: 14px 0 0; text-align: center; font-size: 12px; color: var(--ink-dim); opacity: 0.85; }
+.legal-links a { color: var(--ink-dim); text-decoration: underline; text-underline-offset: 2px; }
+.legal-links a:hover, .legal-links a:focus-visible { color: var(--gold); }
+.legal-links span { margin: 0 6px; opacity: 0.6; }
 /* The end sheet's log & replay disclosure: a summary that reads as the ghost pill
    beside it, with the native marker replaced by a chevron that follows the state. */
 .log-replay {
@@ -673,8 +785,11 @@ table.lb-table thead th {
 table.lb-table .rank { width: 2.8em; text-align: right; padding-right: 10px; color: var(--ink-dim); }
 /* Wide enough for the longest header ("JESTERS") so the columns never touch. */
 table.lb-table .num { width: 5.6em; text-align: right; white-space: nowrap; }
-table.lb-table .name { overflow: hidden; }
-table.lb-table .name span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* One line, cap then name. The name used to be display:block, which pushed the cap onto its own line and
+   made the row read as a picture above a name rather than one identity. */
+table.lb-table .name { overflow: hidden; white-space: nowrap; }
+table.lb-table .name span { display: inline-block; max-width: calc(100% - 1.5em); overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap; vertical-align: middle; }
 table.lb-table tbody tr:last-child td { border-bottom: none; }
 table.lb-table tbody tr:nth-child(1) .rank { color: var(--ink); }
 .tier-gold { color: var(--gold); }
@@ -709,7 +824,7 @@ table.lb-table tbody tr:nth-child(1) .rank { color: var(--ink); }
   .peek { scroll-margin-bottom: 92px; }
   /* A translucent header over a scrolled card smeared the enemy into the belt.
      On a phone the header is a solid band; the blur is a desktop nicety. */
-  .topbar { background: #0d241f; backdrop-filter: none; }
+  .topbar { background: var(--felt-deep); backdrop-filter: none; }
   /* The board is taller than a phone screen once the peek strip is open, and the
      Play button must never be the thing that scrolls away: keep the action bar
      pinned to the bottom edge. */
@@ -726,7 +841,6 @@ table.lb-table tbody tr:nth-child(1) .rank { color: var(--ink); }
      Deselect is dropped here because tapping the card or the peek's own button
      already clears the selection. */
   .actionbar button { font-size: 15px; padding: 12px 14px; }
-  #btn-deselect { display: none; }
   .accurl { margin-bottom: 0; }
 
   /* The floating event chips used to sit over the action bar and the peek strip:
@@ -941,6 +1055,10 @@ body.anim-fast { --speed: 90ms; }
 .drawer-head h2 { margin: 0; font-size: 15px; letter-spacing: 0.06em; text-transform: uppercase; }
 .drawer-actions { display: flex; gap: 8px; }
 .drawer-body { overflow: auto; padding: 10px 14px 24px; }
+/* A5.2: the log is a tab stop (tabindex 0, so a keyboard player can scroll it), and a
+   tab stop must show where it landed. Inner ring, the .seg idiom, so it does not
+   shout beside the sheet of cards it sits under. */
+.drawer-body:focus-visible { outline: 2px solid var(--gold); outline-offset: -2px; }
 .history-turn { margin: 12px 0 4px; font-size: 11px; letter-spacing: 0.14em; text-transform: uppercase; color: var(--gold); }
 .history-turn:first-child { margin-top: 0; }
 .history-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 3px; }
@@ -954,6 +1072,10 @@ body.anim-fast { --speed: 90ms; }
 .history-list .ev-impact { color: var(--ink-dim); }
 .history-cards { display: inline-flex; gap: 2px; vertical-align: middle; margin-right: 4px; }
 .history-cards .card { --card-w-local: 22px; width: 22px; cursor: default; box-shadow: none; }
+/* The hand-off sub-line (A7): "left the Jack of Hearts at 3 — Alfred finished it". It
+   explains the row above it, so it sits inside that row as a second line rather than
+   reading as an entry of its own. */
+.hist-left-to { display: block; font-size: 12px; line-height: 1.3; color: var(--gold); opacity: 0.9; }
 .history-empty { color: var(--ink-dim); font-size: 13px; }
 
 .card-img.is-pixelated { image-rendering: pixelated; }
@@ -1091,6 +1213,15 @@ body[data-theme='dark'] .card-note { color: #b6ac97; }
 .segmented .seg + .seg { border-left: 1px solid rgba(242, 240, 230, 0.12); }
 .segmented .seg[aria-pressed='true'] { background: var(--gold); color: #16211e; font-weight: 700; }
 .segmented .seg:focus-visible { outline: 2px solid var(--gold); outline-offset: -2px; }
+/* A5.2: on the SELECTED segment that ring was gold on gold — measured, outline
+   rgb(212,160,23) on a fill of rgb(212,160,23) — so the one segment a keyboard player
+   most needs to find was the one with no visible ring. The CTA's answer above is the
+   right one here too: a light ring inside the gold. */
+.segmented .seg[aria-pressed='true']:focus-visible { outline-color: var(--card-bg); }
+
+.felt-dot { display: inline-block; width: 14px; height: 14px; border-radius: 50%; margin-right: 8px; vertical-align: -2px; border: 1px solid rgba(242, 240, 230, 0.4); }
+.felt-dot[data-felt-dot='cobalt'] { background: #14294a; }
+.felt-dot[data-felt-dot='green'] { background: #12312a; }
 
 .setting-row { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 8px 0; border-bottom: 1px solid rgba(242, 240, 230, 0.07); }
 .setting-row:last-of-type { border-bottom: 0; }
@@ -1105,6 +1236,9 @@ body[data-theme='dark'] .card-note { color: #b6ac97; }
 .switch[aria-checked='true'] .switch-knob::after { transform: translateX(20px); }
 .switch-text { font-size: 12px; color: var(--ink-dim); min-width: 22px; text-align: left; }
 .switch:focus-visible { outline: 3px solid var(--gold); outline-offset: 3px; border-radius: 999px; }
+/* A switch that cannot be used says so: the Menu music row is disabled when the set carries
+   no tracks (classic) or sound effects are off. The same 0.55 the disabled table toggles use. */
+.switch:disabled { opacity: 0.55; cursor: not-allowed; }
 
 @media (max-width: 559px) {
   .theme-grid { grid-template-columns: repeat(auto-fill, minmax(66px, 1fr)); }
@@ -1458,6 +1592,10 @@ body[data-theme='dark'] .theme-tile[aria-pressed] .tile-sample,
   color: #bfe6cf;
 }
 
+/* A5.2: the code is the lobby's copy button, and a copy button is a keyboard action
+   as much as a tap. Same gold ring the other pill controls wear. */
+.room-code:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }
+
 .lobby-rules,
 .lobby-note {
   margin: 0;
@@ -1654,6 +1792,12 @@ body[data-theme='dark'] .theme-tile[aria-pressed] .tile-sample,
   color: var(--ink, #eee);
 }
 .conn-chip[hidden] { display: none; }
+/* The table's saved state is behind: news, not a fault, so it reads calmer than the
+   transport bar it shares its shape with (T2.4). */
+.save-chip {
+  background: rgba(90, 74, 30, 0.3);
+  border-color: rgba(212, 160, 23, 0.45);
+}
 .conn-chip .link-btn {
   background: none;
   border: 0;
@@ -1663,6 +1807,9 @@ body[data-theme='dark'] .theme-tile[aria-pressed] .tile-sample,
   cursor: pointer;
   font: inherit;
 }
+/* A5.2: "Try again" is the retry the player needs when the table stopped answering,
+   so it is the last control that may go unmarked on a tab landing. */
+.conn-chip .link-btn:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }
 /* Tapping a seat chip switches a spectator's view. */
 .seat.is-tappable {
   cursor: pointer;
@@ -2302,6 +2449,9 @@ body.is-coop .board { position: relative; }
 body.is-coop #pile-attack.is-openable { cursor: pointer; }
 body.is-coop #pile-attack.is-openable:hover .pile-label { color: var(--gold); }
 body.is-coop #pile-attack.is-openable .pile-label::after { content: ' · all'; color: var(--gold); opacity: 0.8; }
+/* A5.2: the pile is a button the way the discard above is (A5.1), so it gets the same
+   focus ring .pile.is-clickable wears. */
+body.is-coop #pile-attack.is-openable:focus-visible { outline: 3px solid var(--gold); outline-offset: 2px; }
 .played-more {
   align-self: flex-end;
   margin-bottom: 6px;
@@ -2315,6 +2465,8 @@ body.is-coop #pile-attack.is-openable .pile-label::after { content: ' · all'; c
   cursor: pointer;
 }
 .played-more:hover { background: var(--gold); color: #1a1206; }
+/* A5.2: same idiom as .linklike — a small pill, a 2px ring. */
+.played-more:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }
 
 /* The host's controls over the table, in the Menu sheet: who is away, the one-use link
    to bring them back, the seat they can hand on, and the switch that ends it all. */
@@ -2417,14 +2569,17 @@ body.is-coop .seat.is-bot .seat-state { color: var(--gold); }
 /* A finished game: the board stops offering actions. The result sheet is modal, so the
    controls behind it must not look pressable. */
 body.is-over .actionbar { opacity: 0.45; }
-body.is-over .actionbar button { pointer-events: none; }
+/* The bar dims on a finished board, but it stays clickable. Two attempts at "inert behind a result" were
+   wrong: pointer-events:none on every button made "Main menu" -- the one control a player wants at "you
+   won" -- mouse-dead the moment the sheet closed (B9). The result sheet is modal and blocks input while it
+   is open, and a play after the game ends is refused by the server, so the CSS does not need to do it. */
 
 /* ---- landscape phone: short and wide -------------------------------------
    A phone on its side is 844x390 CSS px: too wide for the phone breakpoint, too short
    for the desktop three-column grid, which put the hand and the action bar off the
    bottom. Two columns buy back the height the three-column grid wasted; on an 844x390
    device the table still runs past the fold (the action bar sits below it), which is a
-   known limit. */
+   known limit recorded in docs/OUTSTANDING.md. */
 @media (orientation: landscape) and (max-height: 520px) {
   body.is-coop .board {
     grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
@@ -2552,6 +2707,9 @@ body.anim-off .reveal-panel { animation: none; transform: none; }
 .joker-slot img { width: 34px; aspect-ratio: 2.5 / 3.5; object-fit: cover; border-radius: 4px; }
 .joker-slot-label { font-size: 12.5px; }
 .joker-slot.is-on { border-color: var(--gold); box-shadow: 0 0 0 2px color-mix(in srgb, var(--gold) 45%, transparent); }
+/* A5.2: the slots are buttons, and the ring must read even on the selected slot's
+   own gold border — hence the offset, the .tile idiom. */
+.joker-slot:focus-visible { outline: 3px solid var(--gold); outline-offset: 2px; }
 .joker-tile { position: relative; }
 .joker-slot-badge {
   position: absolute;
@@ -2568,3 +2726,141 @@ body.anim-off .reveal-panel { animation: none; transform: none; }
 }
 .joker-slot-badge[hidden] { display: none; }
 .preview { flex-wrap: wrap; }
+
+/* ---------- lesson strip (PLAN-TUTORIAL.md §1) ----------
+   It lives inside .zone-hand, above the hand, rather than in its own grid area: the board's
+   named areas are a closed list at four breakpoints, and an unassigned child is auto-placed
+   into an implicit track, which is how the hand lost half its width at 360 px once (D-57).
+   Normal flow also means the strip cannot cover the hand it is talking about. */
+.lesson-strip {
+  display: grid;
+  gap: 4px;
+  margin-bottom: 8px;
+  padding: 8px 12px;
+  border-radius: var(--radius);
+  border: 1px solid rgba(212, 160, 23, 0.35);
+  background: rgba(212, 160, 23, 0.08);
+  min-width: 0;
+}
+/* `hidden` is the UA's display:none, and any author `display` beats it: without this line
+   an empty strip is laid out above the hand in every ordinary game, which the layout lane
+   caught as a 15 px shift of the hand. */
+.lesson-strip[hidden] { display: none; }
+.lesson-strip[data-lesson-state='done'] { border-color: rgba(63, 166, 107, 0.45); background: rgba(63, 166, 107, 0.1); }
+.lesson-strip[data-lesson-state='free'] { border-color: rgba(242, 240, 230, 0.22); background: rgba(0, 0, 0, 0.18); }
+.lesson-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.lesson-count { font-size: 12px; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--gold); }
+/* `hidden` is the UA's display:none, and any author `display` beats it: without this line
+   an empty strip is laid out above the hand in every ordinary game, which the layout lane
+   caught as a 15 px shift of the hand. */
+.lesson-strip[data-lesson-state='done'] .lesson-count { color: var(--heal); }
+.lesson-strip[data-lesson-state='free'] .lesson-count { color: var(--ink-dim); }
+.lesson-line { margin: 0; font-size: 14px; line-height: 1.4; color: var(--ink); overflow-wrap: anywhere; }
+/* The ring a tour stop draws on the area it is describing: one at a time, gone the moment the step
+   changes. An outline rather than a background, because every area here is art. */
+/* A bot is holding this seat: a banner, not a modal, because the point is to watch the board. */
+.bot-banner {
+  position: sticky;
+  bottom: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 8px;
+  padding: 8px 12px;
+  border-radius: 10px;
+  background: rgba(10, 22, 48, 0.92);
+  border: 1px solid var(--gold);
+  color: var(--ink);
+  font-size: 13px;
+  z-index: 3;
+}
+
+.is-lesson-focus {
+  outline: 2px solid var(--gold);
+  outline-offset: 3px;
+  border-radius: 10px;
+}
+.lesson-next { min-height: var(--tap); }
+
+.lesson-cards {
+  font: 600 13px/1.2 ui-monospace, SFMono-Regular, Menlo, monospace;
+  letter-spacing: 0.04em;
+  color: var(--ink);
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid rgba(242, 240, 230, 0.22);
+  background: rgba(0, 0, 0, 0.18);
+}
+.lesson-back { margin-left: auto; min-height: var(--tap); font-size: 13px; padding: 6px 12px; }
+/* The scripted cards are outlined, not dimmed: the rest of the hand stays at full strength,
+   because a lesson that fades the alternatives teaches nothing about choosing between them. */
+.hand .card.is-scripted { outline: 2px solid var(--gold); outline-offset: 2px; }
+
+.btn-signin { min-height: var(--tap); }
+
+@media (max-width: 559px) {
+  .lesson-strip { padding: 8px 10px; }
+  .lesson-line { font-size: 13.5px; }
+  /* Two lines on a phone: the count and the buttons share the first, the sentence takes the
+     second, and nothing overflows a 360 px column. */
+  .lesson-head { gap: 6px; }
+  .lesson-back { padding: 4px 10px; font-size: 12.5px; }
+}
+
+/* The account sheet's five rows (ADR-016). Same tabular figures as the hall so the columns line up,
+   and the medal columns are narrow because three of them are usually dashes. */
+table.stats-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  margin: 4px 0 2px;
+}
+table.stats-table th,
+table.stats-table td {
+  padding: 5px 6px;
+  text-align: left;
+  border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+}
+table.stats-table thead th {
+  font-size: 11px;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--ink-dim);
+  font-weight: 600;
+}
+table.stats-table tbody th[scope='row'] {
+  font-weight: 600;
+  color: var(--ink-dim);
+  white-space: nowrap;
+}
+table.stats-table .num {
+  text-align: right;
+  width: 3.6em;
+}
+/* The hall's cap mark (ADR-016): a fixed-colour SVG the size of a letter, before the name. It means
+   "played on an account", not "won" -- the tier column already says that. */
+.lb-table .account-cap {
+  width: 1em;
+  height: 1em;
+  vertical-align: middle;
+  margin-right: 6px;
+  opacity: 0.9;
+}
+@media (max-width: 420px) {
+  table.stats-table {
+    font-size: 12px;
+  }
+  table.stats-table th,
+  table.stats-table td {
+    padding: 4px 4px;
+  }
+}
+
+/* The hall's name field for a signed-in player: their account name, shown rather than asked for. */
+.name-fixed {
+  margin: 0;
+  font-weight: 600;
+  color: var(--ink-dim);
+}
