@@ -1,0 +1,215 @@
+{
+  "format": 2,
+  "engineVersion": 2,
+  "id": "first-lesson",
+  "title": "Your first game",
+  "blurb": "Eight cards, one royal, and the whole turn.",
+  "seats": 1,
+  "seed": "TUTORIALS-169",
+  "themeInherit": true,
+  "rules": {
+    "soloJester": true,
+    "exactDamage": true,
+    "allowOverpayDiscard": false,
+    "chaos": false,
+    "passOnDefeat": false
+  },
+  "chapters": [
+    "the table",
+    "the turn",
+    "the kill"
+  ],
+  "opening": {
+    "Enemy": "JH",
+    "Castle": [
+      "JS",
+      "JC",
+      "JD",
+      "QS",
+      "QH",
+      "QC",
+      "QD",
+      "KS",
+      "KH",
+      "KC",
+      "KD"
+    ],
+    "Hand": [
+      "AC",
+      "5S",
+      "6D",
+      "2C",
+      "9S",
+      "8H",
+      "3H",
+      "AD"
+    ],
+    "Tavern": [
+      "5H",
+      "2S",
+      "10S",
+      "10D",
+      "3D",
+      "8S",
+      "8C",
+      "3C",
+      "9H",
+      "4S",
+      "4H",
+      "6C"
+    ],
+    "Discard": [],
+    "JestersLeft": 2
+  },
+  "steps": [
+    {
+      "seq": 1,
+      "chapter": 1,
+      "kind": "tour",
+      "focus": "enemy",
+      "why": "This is the royal you have to beat: the Jack of Hearts. It hits for 10 and it has 20 health. It is immune to hearts, and the number beside it is the damage you must pay after you attack."
+    },
+    {
+      "seq": 2,
+      "chapter": 1,
+      "kind": "tour",
+      "focus": "tavern",
+      "why": "The Tavern is the draw pile. Diamonds draw from it, hearts put cards back under it, and an exact kill puts the royal on top of it."
+    },
+    {
+      "seq": 3,
+      "chapter": 1,
+      "kind": "tour",
+      "focus": "hand",
+      "why": "This is your hand: eight cards. You spend them attacking and paying, and nothing refills them except a diamond or a Jester."
+    },
+    {
+      "seq": 4,
+      "chapter": 1,
+      "kind": "tour",
+      "focus": "jesters",
+      "why": "Two Jesters sit apart from the deck. Tap one to flip it: in solo that throws your hand away and refills it, and it does NOT cancel the royal's immunity. In multiplayer a Jester is played instead, and that does cancel immunity."
+    },
+    {
+      "seq": 5,
+      "chapter": 1,
+      "kind": "tour",
+      "focus": "discard",
+      "why": "The Discard pile is where spent cards go: payments, cards you played, and any royal you beat by MORE than its health. A royal beaten exactly goes to the Tavern instead \u2014 that is the difference the last steps are about."
+    },
+    {
+      "seq": 6,
+      "chapter": 2,
+      "kind": "play",
+      "focus": "hand",
+      "expect": "play 9S",
+      "why": "Play the 9\u2660. A spade raises a shield worth the play's total: 9 damage to the royal, and 9 shield against its 10 attack, so its hit is cut to 1. The shield stays up while this royal lives \u2014 it only resets when a new royal arrives.",
+      "assert": {
+        "damage": 9,
+        "shieldDelta": 9,
+        "bill": 1
+      }
+    },
+    {
+      "seq": 7,
+      "chapter": 2,
+      "kind": "pay_damage",
+      "focus": "bill",
+      "expect": "pay AC",
+      "why": "Pay the 1 with the A\u2663. A payment of exactly 1 covers a bill of 1 \u2014 nothing is left over.",
+      "assert": {
+        "bill": 1,
+        "step4Paid": 1
+      }
+    },
+    {
+      "seq": 8,
+      "chapter": 2,
+      "kind": "play",
+      "focus": "hand",
+      "expect": "play 5S+AD",
+      "why": "Play the 5\u2660 with the A\u2666: an animal companion carries a card of any rank, and both powers count the total of 6. That is 6 damage and 6 more shield. Diamonds ask for 6 cards, but your hand holds at most 8: you spent 2, so only 4 arrive, and you are back to eight.",
+      "assert": {
+        "damage": 6,
+        "shieldDelta": 6,
+        "bill": 0
+      }
+    },
+    {
+      "seq": 9,
+      "chapter": 2,
+      "kind": "play",
+      "focus": "enemy",
+      "expect": "play 5H",
+      "why": "The royal is down to 5 health, so the 5\u2665 is exactly enough: 5 damage, exact kill. Hearts are its own suit, so its immunity stops the heal \u2014 but immunity never stops damage. The kill puts the Jack on top of the Tavern, and a new royal arrives with your shield reset to 0.",
+      "assert": {
+        "damage": 5,
+        "enemyMoves": "tavern",
+        "recruited": true,
+        "immunity": true
+      }
+    },
+    {
+      "seq": 10,
+      "chapter": 3,
+      "kind": "play",
+      "focus": "hand",
+      "expect": "play 2C+2S",
+      "why": "Now the Jack of Spades: immune to spades. Two cards of the same rank combine into one hit of 4 (same-rank combos are capped at 10), the club doubles it to 8, and the spade's 4 shield is banked but wasted \u2014 immunity means it does not stop the 10 coming back.",
+      "assert": {
+        "damage": 8,
+        "doubled": true,
+        "bill": 10
+      }
+    },
+    {
+      "seq": 11,
+      "chapter": 3,
+      "kind": "pay_damage",
+      "focus": "bill",
+      "expect": "pay 10S",
+      "why": "Pay the 10 with the 10\u2660. The 4 shield you banked still cannot apply while a spade royal blocks it, so the whole 10 is due.",
+      "assert": {
+        "bill": 10,
+        "step4Paid": 10
+      }
+    },
+    {
+      "seq": 12,
+      "chapter": 3,
+      "kind": "play",
+      "focus": "tavern",
+      "expect": "play 10D",
+      "why": "The 10\u2666 deals 10 \u2014 the royal is down to 2 \u2014 and diamonds ask for 10 cards, but only 5 fit in an eight-card hand. The first card you draw is the Jack you killed exactly two turns ago: an exact kill puts the royal on top of the Tavern, and a Jack is worth 10 when you spend it.",
+      "assert": {
+        "damage": 10,
+        "bill": 10
+      }
+    },
+    {
+      "seq": 13,
+      "chapter": 3,
+      "kind": "pay_damage",
+      "focus": "bill",
+      "expect": "pay 8C+3C",
+      "why": "Pay 11 with the 8\u2663 and the 3\u2663. You could pay the 10 exactly with the Jack \u2014 but that spends a card worth 10 to cover 10. The last card of a payment may cross the bill, so overpaying with two small cards is legal, and the Jack stays in your hand.",
+      "assert": {
+        "bill": 10,
+        "step4Paid": 11
+      }
+    },
+    {
+      "seq": 14,
+      "chapter": 3,
+      "kind": "play",
+      "focus": "discard",
+      "expect": "play 3H",
+      "why": "The 3\u2665 kills the last 2 health \u2014 but 3 is more than 2, so this is an overkill: the royal goes to the Discard, not the Tavern. Hearts also heal here, because a spade royal is not immune to hearts.",
+      "assert": {
+        "damage": 3,
+        "enemyMoves": "discard",
+        "recruited": false
+      }
+    }
+  ]
+}

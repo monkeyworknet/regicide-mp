@@ -1,0 +1,1507 @@
+{
+  "note": "Two real three-seat games, trimmed to the stretches the hand-off line reads (A7/T1.1). The LEG3-102 events are copied verbatim from /tmp/corpus3/LEG3-102.jsonl and the losing tail from /tmp/corpus3/LEG3-114.jsonl, replayed action by action so each slice is a contiguous run of the game's own log; nothing is hand-written. The global room is what a table would show over LEG3-102: names from the server's own pool, and seat 2 marked as the bot seat, which is the table A7 exists for. A case may carry its own room, so the same real log can also be read at a table where that seat is human. Two of the tests below deliberately share ONE slice: 'the next action finishes the royal' is used both to assert the line fires and to assert that an earlier play in the same stretch does NOT get a line. That is a positive and a negative over the same real playback, which is stronger evidence than two different stretches, so the reuse is intentional and not duplication to fix.",
+  "source": {
+    "replay": "corpus3/LEG3-102.jsonl",
+    "lossReplay": "corpus3/LEG3-114.jsonl",
+    "seed": "LEG3-102",
+    "seats": 3,
+    "policy": "the shipped policy (the corpus A7.1 measured)",
+    "replayedBy": "cmd/legible's own loop: replay.Read -> Build -> engine.Transition per step, the events of each action collected (each case's why names its step range)",
+    "reproducible": false,
+    "whyNotReproducible": "The source replays were /tmp/corpus3/LEG3-102.jsonl and /tmp/corpus3/LEG3-114.jsonl. /tmp/corpus3 no longer exists, and the surviving corpus under ~/projects/regicide-mp/corpus holds 1,556 replays with no LEG3-* run, so these two cannot be re-read or re-trimmed. Checked 2026-11-30 (Group 0 #11).",
+    "stillVerifiableBecause": "The fixture is self-contained: every event the cases exercise is inline here, so the js tests run with no corpus at all, and each case's `why` names the step range it was trimmed from. What is lost is only the ability to regenerate the slices from origin.",
+    "toRegenerate": "Record a 3-seat game with cmd/legible under the shipped policy, save the replay under the repo (not /tmp), then replay it with cmd/legible's loop and trim the same stretches. A future fixture must commit its source replay alongside it - that is the rule this one cannot follow."
+  },
+  "room": {
+    "seats": [
+      {
+        "seat": 0,
+        "name": "Alfred",
+        "bot": false
+      },
+      {
+        "seat": 1,
+        "name": "Matilda",
+        "bot": false
+      },
+      {
+        "seat": 2,
+        "name": "Edith",
+        "bot": true
+      }
+    ]
+  },
+  "cases": [
+    {
+      "name": "the next action finishes the royal",
+      "why": "steps 2-7: seat 2 leaves the Jack of Hearts at 3 and seat 0 finishes it on the very next action. The two plays before it are finished later (4 and 2 actions later), so they must stay bare.",
+      "events": [
+        {
+          "turn": 2,
+          "type": "play",
+          "cards": [
+            "AH",
+            "9C"
+          ],
+          "amount": 10,
+          "seat": 0
+        },
+        {
+          "turn": 2,
+          "type": "hearts",
+          "amount": 3,
+          "seat": 0,
+          "note": "requested 10"
+        },
+        {
+          "turn": 2,
+          "type": "damage",
+          "amount": 20,
+          "seat": 0,
+          "note": "total 20"
+        },
+        {
+          "turn": 2,
+          "type": "defeat",
+          "cards": [
+            "JD"
+          ],
+          "amount": 20,
+          "seat": 0,
+          "note": "exact"
+        },
+        {
+          "turn": 2,
+          "type": "recruit",
+          "cards": [
+            "JD"
+          ],
+          "seat": 0
+        },
+        {
+          "turn": 3,
+          "type": "enemy_reveal",
+          "cards": [
+            "JH"
+          ],
+          "seat": 0
+        },
+        {
+          "turn": 3,
+          "type": "play",
+          "cards": [
+            "3D"
+          ],
+          "amount": 3,
+          "seat": 0
+        },
+        {
+          "turn": 3,
+          "type": "draw",
+          "amount": 3,
+          "seat": 0
+        },
+        {
+          "turn": 3,
+          "type": "damage",
+          "amount": 3,
+          "seat": 0,
+          "note": "total 3"
+        },
+        {
+          "turn": 3,
+          "type": "suffer",
+          "cards": [
+            "10H"
+          ],
+          "amount": 10,
+          "seat": 0,
+          "note": "paid 10/10"
+        },
+        {
+          "turn": 3,
+          "type": "enemy_attack",
+          "amount": 10,
+          "seat": 0,
+          "note": "defended"
+        },
+        {
+          "turn": 3,
+          "type": "turn_end",
+          "seat": 1
+        },
+        {
+          "turn": 4,
+          "type": "play",
+          "cards": [
+            "10S"
+          ],
+          "amount": 10,
+          "seat": 1
+        },
+        {
+          "turn": 4,
+          "type": "shield",
+          "amount": 10,
+          "seat": 0
+        },
+        {
+          "turn": 4,
+          "type": "damage",
+          "amount": 10,
+          "seat": 0,
+          "note": "total 13"
+        },
+        {
+          "turn": 4,
+          "type": "enemy_attack",
+          "seat": 0,
+          "note": "no damage"
+        },
+        {
+          "turn": 4,
+          "type": "turn_end",
+          "seat": 2
+        },
+        {
+          "turn": 5,
+          "type": "play",
+          "cards": [
+            "4D"
+          ],
+          "amount": 4,
+          "seat": 2
+        },
+        {
+          "turn": 5,
+          "type": "draw",
+          "amount": 1,
+          "seat": 2
+        },
+        {
+          "turn": 5,
+          "type": "draw",
+          "amount": 1,
+          "seat": 0
+        },
+        {
+          "turn": 5,
+          "type": "draw",
+          "amount": 1,
+          "seat": 1
+        },
+        {
+          "turn": 5,
+          "type": "damage",
+          "amount": 4,
+          "seat": 0,
+          "note": "total 17"
+        },
+        {
+          "turn": 5,
+          "type": "enemy_attack",
+          "seat": 0,
+          "note": "no damage"
+        },
+        {
+          "turn": 5,
+          "type": "turn_end",
+          "seat": 0
+        },
+        {
+          "turn": 6,
+          "type": "play",
+          "cards": [
+            "9D"
+          ],
+          "amount": 9,
+          "seat": 0
+        },
+        {
+          "turn": 6,
+          "type": "draw",
+          "amount": 1,
+          "seat": 0
+        },
+        {
+          "turn": 6,
+          "type": "damage",
+          "amount": 9,
+          "seat": 0,
+          "note": "total 26"
+        },
+        {
+          "turn": 6,
+          "type": "defeat",
+          "cards": [
+            "JH"
+          ],
+          "amount": 26,
+          "seat": 0,
+          "note": "overkill"
+        },
+        {
+          "turn": 7,
+          "type": "enemy_reveal",
+          "cards": [
+            "JC"
+          ],
+          "seat": 0
+        }
+      ],
+      "want": [
+        {
+          "play": "4D",
+          "left": 3,
+          "note": "total 3",
+          "text": "left the Jack of Hearts at 3 — Alfred finished it"
+        }
+      ]
+    },
+    {
+      "name": "a payment between them is not the very next action",
+      "why": "steps 18-27: the Queen of Clubs takes five plays, and every one is followed by its player's step-4 payment before the next seat acts. The kill lands, but never on the next action, so the tight definition prints nothing.",
+      "events": [
+        {
+          "turn": 14,
+          "type": "play",
+          "cards": [
+            "AD",
+            "2H"
+          ],
+          "amount": 3,
+          "seat": 1
+        },
+        {
+          "turn": 14,
+          "type": "hearts",
+          "amount": 3,
+          "seat": 0,
+          "note": "requested 3"
+        },
+        {
+          "turn": 14,
+          "type": "draw",
+          "amount": 2,
+          "seat": 1
+        },
+        {
+          "turn": 14,
+          "type": "damage",
+          "amount": 3,
+          "seat": 0,
+          "note": "total 30"
+        },
+        {
+          "turn": 14,
+          "type": "defeat",
+          "cards": [
+            "QD"
+          ],
+          "amount": 30,
+          "seat": 0,
+          "note": "exact"
+        },
+        {
+          "turn": 14,
+          "type": "recruit",
+          "cards": [
+            "QD"
+          ],
+          "seat": 0
+        },
+        {
+          "turn": 15,
+          "type": "enemy_reveal",
+          "cards": [
+            "QC"
+          ],
+          "seat": 1
+        },
+        {
+          "turn": 15,
+          "type": "play",
+          "cards": [
+            "3S",
+            "3H"
+          ],
+          "amount": 6,
+          "seat": 1
+        },
+        {
+          "turn": 15,
+          "type": "hearts",
+          "amount": 6,
+          "seat": 0,
+          "note": "requested 6"
+        },
+        {
+          "turn": 15,
+          "type": "shield",
+          "amount": 6,
+          "seat": 0
+        },
+        {
+          "turn": 15,
+          "type": "damage",
+          "amount": 6,
+          "seat": 0,
+          "note": "total 6"
+        },
+        {
+          "turn": 15,
+          "type": "suffer",
+          "cards": [
+            "7H"
+          ],
+          "amount": 7,
+          "seat": 1,
+          "note": "paid 7/9"
+        },
+        {
+          "turn": 15,
+          "type": "suffer",
+          "cards": [
+            "5C"
+          ],
+          "amount": 5,
+          "seat": 1,
+          "note": "paid 12/9"
+        },
+        {
+          "turn": 15,
+          "type": "enemy_attack",
+          "amount": 9,
+          "seat": 0,
+          "note": "defended"
+        },
+        {
+          "turn": 15,
+          "type": "turn_end",
+          "seat": 2
+        },
+        {
+          "turn": 16,
+          "type": "play",
+          "cards": [
+            "5S"
+          ],
+          "amount": 5,
+          "seat": 2
+        },
+        {
+          "turn": 16,
+          "type": "shield",
+          "amount": 11,
+          "seat": 0
+        },
+        {
+          "turn": 16,
+          "type": "damage",
+          "amount": 5,
+          "seat": 0,
+          "note": "total 11"
+        },
+        {
+          "turn": 16,
+          "type": "suffer",
+          "cards": [
+            "6C"
+          ],
+          "amount": 6,
+          "seat": 2,
+          "note": "paid 6/4"
+        },
+        {
+          "turn": 16,
+          "type": "enemy_attack",
+          "amount": 4,
+          "seat": 0,
+          "note": "defended"
+        },
+        {
+          "turn": 16,
+          "type": "turn_end",
+          "seat": 0
+        },
+        {
+          "turn": 17,
+          "type": "play",
+          "cards": [
+            "5D"
+          ],
+          "amount": 5,
+          "seat": 0
+        },
+        {
+          "turn": 17,
+          "type": "draw",
+          "amount": 1,
+          "seat": 0
+        },
+        {
+          "turn": 17,
+          "type": "draw",
+          "amount": 2,
+          "seat": 1
+        },
+        {
+          "turn": 17,
+          "type": "draw",
+          "amount": 2,
+          "seat": 2
+        },
+        {
+          "turn": 17,
+          "type": "damage",
+          "amount": 5,
+          "seat": 0,
+          "note": "total 16"
+        },
+        {
+          "turn": 17,
+          "type": "suffer",
+          "cards": [
+            "8H"
+          ],
+          "amount": 8,
+          "seat": 0,
+          "note": "paid 8/4"
+        },
+        {
+          "turn": 17,
+          "type": "enemy_attack",
+          "amount": 4,
+          "seat": 0,
+          "note": "defended"
+        },
+        {
+          "turn": 17,
+          "type": "turn_end",
+          "seat": 1
+        },
+        {
+          "turn": 18,
+          "type": "play",
+          "cards": [
+            "10D"
+          ],
+          "amount": 10,
+          "seat": 1
+        },
+        {
+          "turn": 18,
+          "type": "draw",
+          "amount": 3,
+          "seat": 1
+        },
+        {
+          "turn": 18,
+          "type": "draw",
+          "amount": 1,
+          "seat": 0
+        },
+        {
+          "turn": 18,
+          "type": "damage",
+          "amount": 10,
+          "seat": 0,
+          "note": "total 26"
+        },
+        {
+          "turn": 18,
+          "type": "suffer",
+          "cards": [
+            "7S"
+          ],
+          "amount": 7,
+          "seat": 1,
+          "note": "paid 7/4"
+        },
+        {
+          "turn": 18,
+          "type": "enemy_attack",
+          "amount": 4,
+          "seat": 0,
+          "note": "defended"
+        },
+        {
+          "turn": 18,
+          "type": "turn_end",
+          "seat": 2
+        },
+        {
+          "turn": 19,
+          "type": "play",
+          "cards": [
+            "9H"
+          ],
+          "amount": 9,
+          "seat": 2
+        },
+        {
+          "turn": 19,
+          "type": "hearts",
+          "amount": 9,
+          "seat": 0,
+          "note": "requested 9"
+        },
+        {
+          "turn": 19,
+          "type": "damage",
+          "amount": 9,
+          "seat": 0,
+          "note": "total 35"
+        },
+        {
+          "turn": 19,
+          "type": "defeat",
+          "cards": [
+            "QC"
+          ],
+          "amount": 35,
+          "seat": 0,
+          "note": "overkill"
+        },
+        {
+          "turn": 20,
+          "type": "enemy_reveal",
+          "cards": [
+            "QH"
+          ],
+          "seat": 2
+        }
+      ],
+      "want": []
+    },
+    {
+      "name": "the leftover comes from the damage event, not the play's attack",
+      "why": "steps 66-72: 2C is 2 attack doubled by clubs to 4 damage, and AC 3D is 4 attack doubled to 8. Summing play.amount would leave the King of Hearts at 12; the damage events leave it at 6. The killing action is the game's last royal: no new enemy is revealed.",
+      "events": [
+        {
+          "turn": 41,
+          "type": "play",
+          "cards": [
+            "7C"
+          ],
+          "amount": 7,
+          "seat": 2
+        },
+        {
+          "turn": 41,
+          "type": "damage",
+          "amount": 7,
+          "seat": 0,
+          "note": "total 40"
+        },
+        {
+          "turn": 41,
+          "type": "defeat",
+          "cards": [
+            "KC"
+          ],
+          "amount": 40,
+          "seat": 0,
+          "note": "exact"
+        },
+        {
+          "turn": 41,
+          "type": "recruit",
+          "cards": [
+            "KC"
+          ],
+          "seat": 0
+        },
+        {
+          "turn": 42,
+          "type": "enemy_reveal",
+          "cards": [
+            "KH"
+          ],
+          "seat": 2
+        },
+        {
+          "turn": 42,
+          "type": "play",
+          "cards": [
+            "QS"
+          ],
+          "amount": 15,
+          "seat": 2
+        },
+        {
+          "turn": 42,
+          "type": "shield",
+          "amount": 15,
+          "seat": 0
+        },
+        {
+          "turn": 42,
+          "type": "damage",
+          "amount": 15,
+          "seat": 0,
+          "note": "total 15"
+        },
+        {
+          "turn": 42,
+          "type": "suffer",
+          "cards": [
+            "QC"
+          ],
+          "amount": 15,
+          "seat": 2,
+          "note": "paid 15/5"
+        },
+        {
+          "turn": 42,
+          "type": "enemy_attack",
+          "amount": 5,
+          "seat": 0,
+          "note": "defended"
+        },
+        {
+          "turn": 42,
+          "type": "turn_end",
+          "seat": 0
+        },
+        {
+          "turn": 43,
+          "type": "play",
+          "cards": [
+            "AS",
+            "6D"
+          ],
+          "amount": 7,
+          "seat": 0
+        },
+        {
+          "turn": 43,
+          "type": "draw",
+          "amount": 2,
+          "seat": 0
+        },
+        {
+          "turn": 43,
+          "type": "draw",
+          "amount": 2,
+          "seat": 1
+        },
+        {
+          "turn": 43,
+          "type": "draw",
+          "amount": 3,
+          "seat": 2
+        },
+        {
+          "turn": 43,
+          "type": "shield",
+          "amount": 22,
+          "seat": 0
+        },
+        {
+          "turn": 43,
+          "type": "damage",
+          "amount": 7,
+          "seat": 0,
+          "note": "total 22"
+        },
+        {
+          "turn": 43,
+          "type": "enemy_attack",
+          "seat": 0,
+          "note": "no damage"
+        },
+        {
+          "turn": 43,
+          "type": "turn_end",
+          "seat": 1
+        },
+        {
+          "turn": 44,
+          "type": "play",
+          "cards": [
+            "2C"
+          ],
+          "amount": 2,
+          "seat": 1
+        },
+        {
+          "turn": 44,
+          "type": "damage",
+          "amount": 4,
+          "seat": 0,
+          "note": "total 26"
+        },
+        {
+          "turn": 44,
+          "type": "enemy_attack",
+          "seat": 0,
+          "note": "no damage"
+        },
+        {
+          "turn": 44,
+          "type": "turn_end",
+          "seat": 2
+        },
+        {
+          "turn": 45,
+          "type": "play",
+          "cards": [
+            "AC",
+            "3D"
+          ],
+          "amount": 4,
+          "seat": 2
+        },
+        {
+          "turn": 45,
+          "type": "draw",
+          "amount": 2,
+          "seat": 2
+        },
+        {
+          "turn": 45,
+          "type": "draw",
+          "amount": 1,
+          "seat": 1
+        },
+        {
+          "turn": 45,
+          "type": "damage",
+          "amount": 8,
+          "seat": 0,
+          "note": "total 34"
+        },
+        {
+          "turn": 45,
+          "type": "enemy_attack",
+          "seat": 0,
+          "note": "no damage"
+        },
+        {
+          "turn": 45,
+          "type": "turn_end",
+          "seat": 0
+        },
+        {
+          "turn": 46,
+          "type": "play",
+          "cards": [
+            "3C"
+          ],
+          "amount": 3,
+          "seat": 0
+        },
+        {
+          "turn": 46,
+          "type": "damage",
+          "amount": 6,
+          "seat": 0,
+          "note": "total 40"
+        },
+        {
+          "turn": 46,
+          "type": "defeat",
+          "cards": [
+            "KH"
+          ],
+          "amount": 40,
+          "seat": 0,
+          "note": "exact"
+        },
+        {
+          "turn": 46,
+          "type": "recruit",
+          "cards": [
+            "KH"
+          ],
+          "seat": 0
+        },
+        {
+          "turn": 46,
+          "type": "tier",
+          "seat": 0,
+          "note": "gold"
+        },
+        {
+          "turn": 46,
+          "type": "win",
+          "seat": 0,
+          "note": "gold"
+        }
+      ],
+      "want": [
+        {
+          "play": "AC 3D",
+          "left": 6,
+          "note": "total 6",
+          "text": "left the King of Hearts at 6 — Alfred finished it"
+        }
+      ]
+    },
+    {
+      "name": "a human hands the kill to a bot",
+      "why": "steps 7-11: seat 1 (Matilda, human) leaves the Jack of Clubs at 3 and the bot chair (seat 2) finishes it. The bot's own play is the killing action, so it carries no line of its own.",
+      "events": [
+        {
+          "turn": 6,
+          "type": "play",
+          "cards": [
+            "9D"
+          ],
+          "amount": 9,
+          "seat": 0
+        },
+        {
+          "turn": 6,
+          "type": "draw",
+          "amount": 1,
+          "seat": 0
+        },
+        {
+          "turn": 6,
+          "type": "damage",
+          "amount": 9,
+          "seat": 0,
+          "note": "total 26"
+        },
+        {
+          "turn": 6,
+          "type": "defeat",
+          "cards": [
+            "JH"
+          ],
+          "amount": 26,
+          "seat": 0,
+          "note": "overkill"
+        },
+        {
+          "turn": 7,
+          "type": "enemy_reveal",
+          "cards": [
+            "JC"
+          ],
+          "seat": 0
+        },
+        {
+          "turn": 7,
+          "type": "play",
+          "cards": [
+            "4H",
+            "4S"
+          ],
+          "amount": 8,
+          "seat": 0
+        },
+        {
+          "turn": 7,
+          "type": "hearts",
+          "amount": 8,
+          "seat": 0,
+          "note": "requested 8"
+        },
+        {
+          "turn": 7,
+          "type": "shield",
+          "amount": 8,
+          "seat": 0
+        },
+        {
+          "turn": 7,
+          "type": "damage",
+          "amount": 8,
+          "seat": 0,
+          "note": "total 8"
+        },
+        {
+          "turn": 7,
+          "type": "suffer",
+          "cards": [
+            "5H"
+          ],
+          "amount": 5,
+          "seat": 0,
+          "note": "paid 5/2"
+        },
+        {
+          "turn": 7,
+          "type": "enemy_attack",
+          "amount": 2,
+          "seat": 0,
+          "note": "defended"
+        },
+        {
+          "turn": 7,
+          "type": "turn_end",
+          "seat": 1
+        },
+        {
+          "turn": 8,
+          "type": "play",
+          "cards": [
+            "AS",
+            "8D"
+          ],
+          "amount": 9,
+          "seat": 1
+        },
+        {
+          "turn": 8,
+          "type": "draw",
+          "amount": 2,
+          "seat": 1
+        },
+        {
+          "turn": 8,
+          "type": "draw",
+          "amount": 3,
+          "seat": 0
+        },
+        {
+          "turn": 8,
+          "type": "shield",
+          "amount": 17,
+          "seat": 0
+        },
+        {
+          "turn": 8,
+          "type": "damage",
+          "amount": 9,
+          "seat": 0,
+          "note": "total 17"
+        },
+        {
+          "turn": 8,
+          "type": "enemy_attack",
+          "seat": 0,
+          "note": "no damage"
+        },
+        {
+          "turn": 8,
+          "type": "turn_end",
+          "seat": 2
+        },
+        {
+          "turn": 9,
+          "type": "play",
+          "cards": [
+            "4C"
+          ],
+          "amount": 4,
+          "seat": 2
+        },
+        {
+          "turn": 9,
+          "type": "damage",
+          "amount": 4,
+          "seat": 0,
+          "note": "total 21"
+        },
+        {
+          "turn": 9,
+          "type": "defeat",
+          "cards": [
+            "JC"
+          ],
+          "amount": 21,
+          "seat": 0,
+          "note": "overkill"
+        },
+        {
+          "turn": 10,
+          "type": "enemy_reveal",
+          "cards": [
+            "QD"
+          ],
+          "seat": 2
+        }
+      ],
+      "want": [
+        {
+          "play": "AS 8D",
+          "left": 3,
+          "note": "total 3",
+          "text": "left the Jack of Clubs at 3 — Edith (bot) finished it"
+        }
+      ]
+    },
+    {
+      "name": "nobody kills the royal",
+      "why": "LEG3-114, steps 39-48: the King of Diamonds is revealed on turn 25 and takes seven plays (total 35), then the table loses on turn 32. There is no defeat event for it anywhere in the slice, so no play may carry a line.",
+      "events": [
+        {
+          "turn": 25,
+          "type": "enemy_reveal",
+          "cards": [
+            "KD"
+          ],
+          "seat": 1
+        },
+        {
+          "turn": 25,
+          "type": "play",
+          "cards": [
+            "10S"
+          ],
+          "amount": 10,
+          "seat": 1
+        },
+        {
+          "turn": 25,
+          "type": "shield",
+          "amount": 10,
+          "seat": 0
+        },
+        {
+          "turn": 25,
+          "type": "damage",
+          "amount": 10,
+          "seat": 0,
+          "note": "total 10"
+        },
+        {
+          "turn": 25,
+          "type": "suffer",
+          "cards": [
+            "9D"
+          ],
+          "amount": 9,
+          "seat": 1,
+          "note": "paid 9/10"
+        },
+        {
+          "turn": 25,
+          "type": "suffer",
+          "cards": [
+            "2C"
+          ],
+          "amount": 2,
+          "seat": 1,
+          "note": "paid 11/10"
+        },
+        {
+          "turn": 25,
+          "type": "enemy_attack",
+          "amount": 10,
+          "seat": 0,
+          "note": "defended"
+        },
+        {
+          "turn": 25,
+          "type": "turn_end",
+          "seat": 2
+        },
+        {
+          "turn": 26,
+          "type": "play",
+          "cards": [
+            "5S"
+          ],
+          "amount": 5,
+          "seat": 2
+        },
+        {
+          "turn": 26,
+          "type": "shield",
+          "amount": 15,
+          "seat": 0
+        },
+        {
+          "turn": 26,
+          "type": "damage",
+          "amount": 5,
+          "seat": 0,
+          "note": "total 15"
+        },
+        {
+          "turn": 26,
+          "type": "suffer",
+          "cards": [
+            "QD"
+          ],
+          "amount": 15,
+          "seat": 2,
+          "note": "paid 15/5"
+        },
+        {
+          "turn": 26,
+          "type": "enemy_attack",
+          "amount": 5,
+          "seat": 0,
+          "note": "defended"
+        },
+        {
+          "turn": 26,
+          "type": "turn_end",
+          "seat": 0
+        },
+        {
+          "turn": 27,
+          "type": "play",
+          "cards": [
+            "7S"
+          ],
+          "amount": 7,
+          "seat": 0
+        },
+        {
+          "turn": 27,
+          "type": "shield",
+          "amount": 22,
+          "seat": 0
+        },
+        {
+          "turn": 27,
+          "type": "damage",
+          "amount": 7,
+          "seat": 0,
+          "note": "total 22"
+        },
+        {
+          "turn": 27,
+          "type": "enemy_attack",
+          "seat": 0,
+          "note": "no damage"
+        },
+        {
+          "turn": 27,
+          "type": "turn_end",
+          "seat": 1
+        },
+        {
+          "turn": 28,
+          "type": "play",
+          "cards": [
+            "2D"
+          ],
+          "amount": 2,
+          "seat": 1
+        },
+        {
+          "turn": 28,
+          "type": "damage",
+          "amount": 2,
+          "seat": 0,
+          "note": "total 24"
+        },
+        {
+          "turn": 28,
+          "type": "enemy_attack",
+          "seat": 0,
+          "note": "no damage"
+        },
+        {
+          "turn": 28,
+          "type": "turn_end",
+          "seat": 2
+        },
+        {
+          "turn": 29,
+          "type": "play",
+          "cards": [
+            "4S"
+          ],
+          "amount": 4,
+          "seat": 2
+        },
+        {
+          "turn": 29,
+          "type": "shield",
+          "amount": 26,
+          "seat": 0
+        },
+        {
+          "turn": 29,
+          "type": "damage",
+          "amount": 4,
+          "seat": 0,
+          "note": "total 28"
+        },
+        {
+          "turn": 29,
+          "type": "enemy_attack",
+          "seat": 0,
+          "note": "no damage"
+        },
+        {
+          "turn": 29,
+          "type": "turn_end",
+          "seat": 0
+        },
+        {
+          "turn": 30,
+          "type": "play",
+          "cards": [
+            "2H"
+          ],
+          "amount": 2,
+          "seat": 0
+        },
+        {
+          "turn": 30,
+          "type": "hearts",
+          "amount": 2,
+          "seat": 0,
+          "note": "requested 2"
+        },
+        {
+          "turn": 30,
+          "type": "damage",
+          "amount": 2,
+          "seat": 0,
+          "note": "total 30"
+        },
+        {
+          "turn": 30,
+          "type": "enemy_attack",
+          "seat": 0,
+          "note": "no damage"
+        },
+        {
+          "turn": 30,
+          "type": "turn_end",
+          "seat": 1
+        },
+        {
+          "turn": 31,
+          "type": "play",
+          "cards": [
+            "5D"
+          ],
+          "amount": 5,
+          "seat": 1
+        },
+        {
+          "turn": 31,
+          "type": "damage",
+          "amount": 5,
+          "seat": 0,
+          "note": "total 35"
+        },
+        {
+          "turn": 31,
+          "type": "enemy_attack",
+          "seat": 0,
+          "note": "no damage"
+        },
+        {
+          "turn": 31,
+          "type": "turn_end",
+          "seat": 2
+        },
+        {
+          "turn": 32,
+          "type": "lose",
+          "seat": 2,
+          "note": "cannot_act"
+        }
+      ],
+      "want": []
+    },
+    {
+      "name": "a human hands the kill to another human",
+      "why": "The Jack of Clubs stretch from steps 7-11 of LEG3-102, read at a different table: seat 2 is a named human here, not the bot of the global room. The finishing seat must be named without a (bot) mark, which the global room cannot prove.",
+      "room": {
+        "seats": [
+          {
+            "seat": 0,
+            "name": "Alfred",
+            "bot": false
+          },
+          {
+            "seat": 1,
+            "name": "Matilda",
+            "bot": false
+          },
+          {
+            "seat": 2,
+            "name": "Edith",
+            "bot": false
+          }
+        ]
+      },
+      "events": [
+        {
+          "turn": 6,
+          "type": "play",
+          "cards": [
+            "9D"
+          ],
+          "amount": 9,
+          "seat": 0
+        },
+        {
+          "turn": 6,
+          "type": "draw",
+          "amount": 1,
+          "seat": 0
+        },
+        {
+          "turn": 6,
+          "type": "damage",
+          "amount": 9,
+          "seat": 0,
+          "note": "total 26"
+        },
+        {
+          "turn": 6,
+          "type": "defeat",
+          "cards": [
+            "JH"
+          ],
+          "amount": 26,
+          "seat": 0,
+          "note": "overkill"
+        },
+        {
+          "turn": 7,
+          "type": "enemy_reveal",
+          "cards": [
+            "JC"
+          ],
+          "seat": 0
+        },
+        {
+          "turn": 7,
+          "type": "play",
+          "cards": [
+            "4H",
+            "4S"
+          ],
+          "amount": 8,
+          "seat": 0
+        },
+        {
+          "turn": 7,
+          "type": "hearts",
+          "amount": 8,
+          "seat": 0,
+          "note": "requested 8"
+        },
+        {
+          "turn": 7,
+          "type": "shield",
+          "amount": 8,
+          "seat": 0
+        },
+        {
+          "turn": 7,
+          "type": "damage",
+          "amount": 8,
+          "seat": 0,
+          "note": "total 8"
+        },
+        {
+          "turn": 7,
+          "type": "suffer",
+          "cards": [
+            "5H"
+          ],
+          "amount": 5,
+          "seat": 0,
+          "note": "paid 5/2"
+        },
+        {
+          "turn": 7,
+          "type": "enemy_attack",
+          "amount": 2,
+          "seat": 0,
+          "note": "defended"
+        },
+        {
+          "turn": 7,
+          "type": "turn_end",
+          "seat": 1
+        },
+        {
+          "turn": 8,
+          "type": "play",
+          "cards": [
+            "AS",
+            "8D"
+          ],
+          "amount": 9,
+          "seat": 1
+        },
+        {
+          "turn": 8,
+          "type": "draw",
+          "amount": 2,
+          "seat": 1
+        },
+        {
+          "turn": 8,
+          "type": "draw",
+          "amount": 3,
+          "seat": 0
+        },
+        {
+          "turn": 8,
+          "type": "shield",
+          "amount": 17,
+          "seat": 0
+        },
+        {
+          "turn": 8,
+          "type": "damage",
+          "amount": 9,
+          "seat": 0,
+          "note": "total 17"
+        },
+        {
+          "turn": 8,
+          "type": "enemy_attack",
+          "seat": 0,
+          "note": "no damage"
+        },
+        {
+          "turn": 8,
+          "type": "turn_end",
+          "seat": 2
+        },
+        {
+          "turn": 9,
+          "type": "play",
+          "cards": [
+            "4C"
+          ],
+          "amount": 4,
+          "seat": 2
+        },
+        {
+          "turn": 9,
+          "type": "damage",
+          "amount": 4,
+          "seat": 0,
+          "note": "total 21"
+        },
+        {
+          "turn": 9,
+          "type": "defeat",
+          "cards": [
+            "JC"
+          ],
+          "amount": 21,
+          "seat": 0,
+          "note": "overkill"
+        },
+        {
+          "turn": 10,
+          "type": "enemy_reveal",
+          "cards": [
+            "QD"
+          ],
+          "seat": 2
+        }
+      ],
+      "want": [
+        {
+          "play": "AS 8D",
+          "left": 3,
+          "note": "total 3",
+          "text": "left the Jack of Clubs at 3 — Edith finished it"
+        }
+      ]
+    }
+  ]
+}

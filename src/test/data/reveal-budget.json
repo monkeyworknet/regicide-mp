@@ -1,0 +1,189 @@
+{
+  "note": "One fixture, two readers: TestRevealBudget (Go) and the node test in src/test/js/ui.test.mjs. A batch of events and the milliseconds the table must hold it. Equal constants on both sides would not prove the two sides count the same panels; this does (A3.5). Every case is co-op (two seats): a solo table shows royal news only, so its budget is tested separately.",
+  "cases": [
+    {
+      "name": "a one-card play",
+      "events": [
+        {
+          "type": "play",
+          "seat": 1,
+          "cards": [
+            "10S"
+          ]
+        }
+      ],
+      "ms": 1560
+    },
+    {
+      "name": "a three-card play staggers its faces",
+      "events": [
+        {
+          "type": "play",
+          "seat": 1,
+          "cards": [
+            "2C",
+            "2S",
+            "5D"
+          ]
+        }
+      ],
+      "ms": 1720
+    },
+    {
+      "name": "a payment of three cards is one panel with three faces",
+      "events": [
+        {
+          "type": "suffer",
+          "seat": 1,
+          "cards": [
+            "8C"
+          ]
+        },
+        {
+          "type": "suffer",
+          "seat": 1,
+          "cards": [
+            "7H"
+          ]
+        },
+        {
+          "type": "suffer",
+          "seat": 1,
+          "cards": [
+            "3D"
+          ]
+        }
+      ],
+      "ms": 1720
+    },
+    {
+      "name": "two seats paying is two panels",
+      "events": [
+        {
+          "type": "suffer",
+          "seat": 0,
+          "cards": [
+            "8C"
+          ]
+        },
+        {
+          "type": "suffer",
+          "seat": 1,
+          "cards": [
+            "7H"
+          ]
+        }
+      ],
+      "ms": 3120
+    },
+    {
+      "name": "an exact defeat is held 300 ms longer",
+      "events": [
+        {
+          "type": "defeat",
+          "cards": [
+            "JS"
+          ],
+          "note": "exact"
+        }
+      ],
+      "ms": 1560
+    },
+    {
+      "name": "an ordinary defeat is not",
+      "events": [
+        {
+          "type": "defeat",
+          "cards": [
+            "JS"
+          ],
+          "note": "overkill"
+        }
+      ],
+      "ms": 1260
+    },
+    {
+      "name": "a kill that reveals the next royal",
+      "events": [
+        {
+          "type": "play",
+          "seat": 1,
+          "cards": [
+            "10C"
+          ]
+        },
+        {
+          "type": "damage",
+          "amount": 20,
+          "note": "total 20"
+        },
+        {
+          "type": "defeat",
+          "cards": [
+            "JS"
+          ],
+          "note": "exact"
+        },
+        {
+          "type": "enemy_reveal",
+          "cards": [
+            "JH"
+          ]
+        }
+      ],
+      "ms": 4380
+    },
+    {
+      "name": "a Jester play is one panel",
+      "events": [
+        {
+          "type": "play",
+          "seat": 1,
+          "cards": [
+            "J1"
+          ],
+          "note": "jester: immunity cancelled"
+        }
+      ],
+      "ms": 1560
+    },
+    {
+      "name": "a yield shows nothing",
+      "events": [
+        {
+          "type": "yield",
+          "seat": 1
+        },
+        {
+          "type": "turn_end",
+          "seat": 1
+        }
+      ],
+      "ms": 0
+    },
+    {
+      "name": "a payment split by a non-panel event is two panels",
+      "events": [
+        {
+          "type": "suffer",
+          "seat": 1,
+          "cards": [
+            "8C"
+          ]
+        },
+        {
+          "type": "damage",
+          "amount": 0
+        },
+        {
+          "type": "suffer",
+          "seat": 1,
+          "cards": [
+            "7H"
+          ]
+        }
+      ],
+      "ms": 3120
+    }
+  ]
+}

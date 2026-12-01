@@ -1,5 +1,7 @@
 # Build output and runtime state are never committed.
-bin/
-.run/
-data/
-artifacts/
+# NOTE the leading slashes: an unanchored `data/` also ignores
+# src/regicide/tutorial/data, which `//go:embed data/*.json` needs to build.
+/bin/
+/.run/
+/data/
+/artifacts/
